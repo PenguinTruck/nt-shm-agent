@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LAYER="${1:-dev1}"
+VM="nt-${LAYER}"
+DIR="$(cd "$(dirname "$0")/.." DIR="$(cd "$(dirname "$0")" && pwd)"DIR="$(cd "$(dirname "$0")" && pwd)" pwd)"
+
+make -C "$DIR" nt-shm-agent.exe nt-tsf64.dll nt-tsf32.dll
+
+"${NT_LAYER_SH:-$HOME/vms/nt-base/nt-layer.sh}" exec "$LAYER" '
+Disable-ScheduledTask -TaskName NTVideoAgent -EA SilentlyContinue | Out-Null
+Stop-Process -Name nt-video-agent,nt-shm-agent -Force -EA SilentlyContinue
+New-Item -ItemType Directory -Force -Path C:\nt-seamless | Out-Null
+# Move any loaded TSF DLLs aside so Windows lets us replace them without reboot
+foreach ($f in @("nt-tsf64.dll", "nt-tsf32.dll")) {
+    $p = "C:\nt-seamless\$f"
+    if (Test-Path $p) {
+        $old = "C:\nt-seamless\$f.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+        Move-Item -Force -Path $p -Destination $old -EA SilentlyContinue
+    }
+}
+Get-ChildItem C:\nt-seamless\nt-tsf*.old.* -EA SilentlyContinue | Remove-Item -Force -EA SilentlyContinue
+exit 0
+' >/dev/null
+
+python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
+import sys, subprocess, json, base64, os
+vm = sys.argv[1]
+files = [
+    (sys.argv[2], r'C:\nt-seamless\nt-shm-agent.exe'),
+    (sys.argv[3], r'C:\nt-seamless\nt-tsf64.dll'),
+    (sys.argv[4], r'C:\nt-seamless\nt-tsf32.dll'),
+]
+def qga(payload):
+    out = subprocess.check_output(['virsh', '-c', 'qemu:///system', 'qemu-agent-command', vm, json.dumps(payload)], text=True)
+    return json.loads(out)['return']
+for src, dst in files:
+    data = open(src, 'rb').read()
+    h = qga({'execute': 'guest-file-open', 'arguments': {'path': dst, 'mode': 'wb'}})
+    try:
+        for i in range(0, len(data), 48*1024):
+            qga({'execute': 'guest-file-write', 'arguments': {'handle': h, 'buf-b64': base64.b64encode(data[i:i+48*1024]).decode()}})
+    finally:
+        qga({'execute': 'guest-file-close', 'arguments': {'handle': h}})
+    print(f"Uploaded {os.path.basename(src)} ({len(data)} bytes) -> {vm}:{dst}")
+PY
+
+"${NT_LAYER_SH:-$HOME/vms/nt-base/nt-layer.sh}" exec "$LAYER" '
+# Grant ALL APPLICATION PACKAGES (UWP/WinUI3) & RESTRICTED PACKAGES execute access to C:\nt-seamless & TSF DLLs
+icacls C:\nt-seamless /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" /Q | Out-Null
+icacls C:\nt-seamless\nt-tsf64.dll /grant "*S-1-15-2-1:(RX)" "*S-1-15-2-2:(RX)" /Q | Out-Null
+icacls C:\nt-seamless\nt-tsf32.dll /grant "*S-1-15-2-1:(RX)" "*S-1-15-2-2:(RX)" /Q | Out-Null
+
+# Register both 64-bit and 32-bit (WoW64) COM + TSF profiles
+$p64 = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList "/s","C:\nt-seamless\nt-tsf64.dll" -Wait -PassThru
+$p32 = Start-Process -FilePath "$env:SystemRoot\SysWOW64\regsvr32.exe" -ArgumentList "/s","C:\nt-seamless\nt-tsf32.dll" -Wait -PassThru
+Write-Host ("regsvr32 x64=" + $p64.ExitCode + " x86=" + $p32.ExitCode)
+
+schtasks /Create /TN "NTShmAgent" /TR "C:\nt-seamless\nt-shm-agent.exe" /SC ONLOGON /RU dev /RP dev /IT /RL HIGHEST /F | Out-Null
+schtasks /Run /TN "NTShmAgent" 2>$null | Out-Null
+'
+echo "Deployed nt-shm-agent.exe + nt-tsf64/32.dll on ${VM}"
