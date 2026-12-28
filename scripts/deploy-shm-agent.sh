@@ -2,7 +2,7 @@
 set -euo pipefail
 LAYER="${1:-dev1}"
 VM="nt-${LAYER}"
-DIR="$(cd "$(dirname "$0")/.." DIR="$(cd "$(dirname "$0")" && pwd)"DIR="$(cd "$(dirname "$0")" && pwd)" pwd)"
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 make -C "$DIR" nt-shm-agent.exe nt-vsock-rdp.exe nt-url-open.exe nt-tsf64.dll nt-tsf32.dll
 
@@ -22,7 +22,7 @@ Get-ChildItem C:\nt-seamless\nt-tsf*.old.* -EA SilentlyContinue | Remove-Item -F
 exit 0
 ' >/dev/null
 
-python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-vsock-rdp.exe" "$DIR/nt-url-open.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
+python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-vsock-rdp.exe" "$DIR/nt-url-open.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" "$DIR/scripts/default-browser-assoc.xml" <<'PY'
 import sys, subprocess, json, base64, os
 vm = sys.argv[1]
 files = [
@@ -31,6 +31,7 @@ files = [
     (sys.argv[4], r'C:\nt-seamless\nt-url-open.exe'),
     (sys.argv[5], r'C:\nt-seamless\nt-tsf64.dll'),
     (sys.argv[6], r'C:\nt-seamless\nt-tsf32.dll'),
+    (sys.argv[7], r'C:\nt-seamless\default-browser-assoc.xml'),
 ]
 def qga(payload):
     out = subprocess.check_output(['virsh', '-c', 'qemu:///system', 'qemu-agent-command', vm, json.dumps(payload)], text=True)
@@ -74,6 +75,44 @@ Set-ItemProperty -Path "$cap\URLAssociations" -Name "https" -Value "NTSeamlessUR
 Set-ItemProperty -Path "$cap\URLAssociations" -Name "mailto" -Value "NTSeamlessURL"
 New-Item -Path "HKLM:\SOFTWARE\RegisteredApplications" -Force | Out-Null
 Set-ItemProperty -Path "HKLM:\SOFTWARE\RegisteredApplications" -Name "NTSeamlessBrowser" -Value "Software\Clients\StartMenuInternet\NTSeamlessBrowser\Capabilities"
+
+# Layer 1: Safely merge http/https/mailto -> NTSeamlessURL into OEMDefaultAssociations via official DISM
+# (preserving all existing Windows file associations; applies automatically to new user profiles / fresh images)
+$baseXmlPath = "C:\Windows\System32\OEMDefaultAssociations.xml"
+$exportXmlPath = "C:\nt-seamless\oem-base-export.xml"
+$mergedXmlPath = "C:\nt-seamless\default-browser-assoc.xml"
+[xml]$doc = $null
+if (Test-Path $baseXmlPath) {
+    try {
+        [xml]$cand = Get-Content -Path $baseXmlPath -Raw -Encoding UTF8
+        if ($cand.DefaultAssociations -and @($cand.DefaultAssociations.Association).Count -ge 10) { $doc = $cand }
+    } catch {}
+}
+if ($null -eq $doc) {
+    $pe = Start-Process -FilePath "$env:SystemRoot\System32\Dism.exe" -ArgumentList "/Online","/Export-DefaultAppAssociations:$exportXmlPath" -Wait -PassThru -WindowStyle Hidden
+    if ($pe.ExitCode -eq 0 -and (Test-Path $exportXmlPath)) {
+        try { [xml]$doc = Get-Content -Path $exportXmlPath -Raw -Encoding UTF8 } catch {}
+    }
+}
+if ($null -eq $doc -or -not $doc.DefaultAssociations) {
+    [xml]$doc = Get-Content -Path $mergedXmlPath -Raw -Encoding UTF8
+} else {
+    $root = $doc.DefaultAssociations
+    foreach ($id in @("http","https","mailto")) {
+        foreach ($old in @($root.SelectNodes("Association[@Identifier='$id']"))) { $root.RemoveChild($old) | Out-Null }
+        $el = $doc.CreateElement("Association")
+        $el.SetAttribute("Identifier", $id)
+        $el.SetAttribute("ProgId", "NTSeamlessURL")
+        $el.SetAttribute("ApplicationName", "NT-Seamless Linux Browser")
+        $root.AppendChild($el) | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sw = New-Object System.IO.StreamWriter($mergedXmlPath, $false, $utf8NoBom)
+    $doc.Save($sw)
+    $sw.Close()
+}
+$dismProc = Start-Process -FilePath "$env:SystemRoot\System32\Dism.exe" -ArgumentList "/Online","/Import-DefaultAppAssociations:$mergedXmlPath" -Wait -PassThru -WindowStyle Hidden
+Write-Host ("DISM Import-DefaultAppAssociations exit=" + $dismProc.ExitCode)
 
 schtasks /Create /TN "NTVsockRdpRelay" /TR "C:\nt-seamless\nt-vsock-rdp.exe" /SC ONSTART /RU SYSTEM /RL HIGHEST /F | Out-Null
 schtasks /Run /TN "NTVsockRdpRelay" 2>$null | Out-Null

@@ -111,6 +111,33 @@ static int send_all(SOCKET s, const char *buf, int len) {
     return 0;
 }
 
+static int read_user_choice_progid(const wchar_t *scheme, wchar_t *out, DWORD out_chars) {
+    wchar_t paths[2][256];
+    _snwprintf(paths[0], 256,
+        L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoiceLatest\\ProgId",
+        scheme);
+    _snwprintf(paths[1], 256,
+        L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoice",
+        scheme);
+    paths[0][255] = L'\0';
+    paths[1][255] = L'\0';
+
+    for (int i = 0; i < 2; i++) {
+        HKEY hKey = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, paths[i], 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            DWORD type = 0;
+            DWORD cb = out_chars * (DWORD)sizeof(wchar_t);
+            LONG rc = RegQueryValueExW(hKey, L"ProgId", NULL, &type, (LPBYTE)out, &cb);
+            RegCloseKey(hKey);
+            if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && out[0] != L'\0') {
+                out[out_chars - 1] = L'\0';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShow) {
     (void)hInst; (void)hPrev; (void)lpCmdLine; (void)nShow;
     int argc = 0;
@@ -118,6 +145,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     if (!argv || argc < 2) {
         if (argv) LocalFree(argv);
         return 1;
+    }
+
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--open-default-settings") == 0) {
+            LocalFree(argv);
+            HINSTANCE res = ShellExecuteW(
+                NULL, L"open",
+                L"ms-settings:defaultapps?registeredAppMachine=NTSeamlessBrowser",
+                NULL, NULL, SW_SHOWNORMAL);
+            return ((INT_PTR)res > 32) ? 0 : 6;
+        }
+        if (wcscmp(argv[i], L"--check-default") == 0) {
+            LocalFree(argv);
+            wchar_t http_id[128] = {0}, https_id[128] = {0};
+            int ok_http = read_user_choice_progid(L"http", http_id, 128) &&
+                          _wcsicmp(http_id, L"NTSeamlessURL") == 0;
+            int ok_https = read_user_choice_progid(L"https", https_id, 128) &&
+                           _wcsicmp(https_id, L"NTSeamlessURL") == 0;
+            return (ok_http && ok_https) ? 0 : 1;
+        }
     }
 
     const wchar_t *wurl = NULL;
