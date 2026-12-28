@@ -111,20 +111,30 @@ static int send_all(SOCKET s, const char *buf, int len) {
     return 0;
 }
 
-static int read_user_choice_progid(const wchar_t *scheme, wchar_t *out, DWORD out_chars) {
-    wchar_t paths[2][256];
-    _snwprintf(paths[0], 256,
-        L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoiceLatest\\ProgId",
-        scheme);
-    _snwprintf(paths[1], 256,
-        L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoice",
-        scheme);
-    paths[0][255] = L'\0';
-    paths[1][255] = L'\0';
+static int read_user_choice_progid_root(HKEY hRoot, const wchar_t *prefix, const wchar_t *scheme,
+                                        wchar_t *out, DWORD out_chars) {
+    wchar_t paths[2][384];
+    if (prefix && prefix[0]) {
+        _snwprintf(paths[0], 384,
+            L"%ls\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoiceLatest\\ProgId",
+            prefix, scheme);
+        _snwprintf(paths[1], 384,
+            L"%ls\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoice",
+            prefix, scheme);
+    } else {
+        _snwprintf(paths[0], 384,
+            L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoiceLatest\\ProgId",
+            scheme);
+        _snwprintf(paths[1], 384,
+            L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\%ls\\UserChoice",
+            scheme);
+    }
+    paths[0][383] = L'\0';
+    paths[1][383] = L'\0';
 
     for (int i = 0; i < 2; i++) {
         HKEY hKey = NULL;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, paths[i], 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        if (RegOpenKeyExW(hRoot, paths[i], 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
             DWORD type = 0;
             DWORD cb = out_chars * (DWORD)sizeof(wchar_t);
             LONG rc = RegQueryValueExW(hKey, L"ProgId", NULL, &type, (LPBYTE)out, &cb);
@@ -138,6 +148,56 @@ static int read_user_choice_progid(const wchar_t *scheme, wchar_t *out, DWORD ou
     return 0;
 }
 
+static int read_user_choice_progid(const wchar_t *scheme, wchar_t *out, DWORD out_chars) {
+    return read_user_choice_progid_root(HKEY_CURRENT_USER, NULL, scheme, out, out_chars);
+}
+
+static void write_status_json(void) {
+    int registered = 0;
+    HKEY hReg = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\RegisteredApplications", 0, KEY_READ, &hReg) == ERROR_SUCCESS) {
+        wchar_t val[256] = {0};
+        DWORD cb = sizeof(val), type = 0;
+        if (RegQueryValueExW(hReg, L"NTSeamlessBrowser", NULL, &type, (LPBYTE)val, &cb) == ERROR_SUCCESS && val[0]) {
+            registered = 1;
+        }
+        RegCloseKey(hReg);
+    }
+
+    wchar_t w_http[128] = {0}, w_https[128] = {0};
+    for (DWORD idx = 0; ; idx++) {
+        wchar_t sid[128] = {0};
+        DWORD sid_len = 128;
+        LONG rc = RegEnumKeyExW(HKEY_USERS, idx, sid, &sid_len, NULL, NULL, NULL, NULL);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (wcsncmp(sid, L"S-1-5-21-", 9) != 0) continue;
+        if (wcsstr(sid, L"_Classes") != NULL) continue;
+        wchar_t tmp[128] = {0};
+        if (read_user_choice_progid_root(HKEY_USERS, sid, L"http", tmp, 128)) wcscpy(w_http, tmp);
+        tmp[0] = L'\0';
+        if (read_user_choice_progid_root(HKEY_USERS, sid, L"https", tmp, 128)) wcscpy(w_https, tmp);
+    }
+
+    char http_u8[256] = "", https_u8[256] = "";
+    WideCharToMultiByte(CP_UTF8, 0, w_http, -1, http_u8, (int)sizeof(http_u8), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, w_https, -1, https_u8, (int)sizeof(https_u8), NULL, NULL);
+    for (char *p = http_u8; *p; p++) if (*p == '"' || *p == '\\') *p = '_';
+    for (char *p = https_u8; *p; p++) if (*p == '"' || *p == '\\') *p = '_';
+
+    char out[768];
+    int n = snprintf(out, sizeof(out),
+        "{\"registered\":%s,\"exe_present\":true,\"http_progid\":\"%s\",\"https_progid\":\"%s\"}\n",
+        registered ? "true" : "false", http_u8, https_u8);
+    if (n > 0) {
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut && hOut != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hOut, out, (DWORD)n, &written, NULL);
+        }
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShow) {
     (void)hInst; (void)hPrev; (void)lpCmdLine; (void)nShow;
     int argc = 0;
@@ -148,6 +208,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     }
 
     for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--status") == 0) {
+            LocalFree(argv);
+            write_status_json();
+            return 0;
+        }
         if (wcscmp(argv[i], L"--open-default-settings") == 0) {
             LocalFree(argv);
             HINSTANCE res = ShellExecuteW(
