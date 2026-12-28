@@ -2,12 +2,15 @@ CC64 ?= x86_64-w64-mingw32-gcc
 CC32 ?= i686-w64-mingw32-gcc
 CFLAGS ?= -O2 -Wall -Wextra -Icommon
 
-ALL_TARGETS := nt-shm-agent.exe nt-tsf64.dll nt-tsf32.dll nt-video-agent.exe nt-agent.exe
+ALL_TARGETS := nt-shm-agent.exe nt-vsock-rdp.exe nt-tsf64.dll nt-tsf32.dll nt-video-agent.exe nt-agent.exe
 
 all: $(ALL_TARGETS)
 
 nt-shm-agent.exe: src/nt_shm_agent.c src/nt_audio_win.c src/nt_audio_win.h common/audio_dsp.c common/audio_dsp.h common/shm_video.h common/shm_audio.h
 	$(CC64) $(CFLAGS) -mwindows -o $@ src/nt_shm_agent.c src/nt_audio_win.c common/audio_dsp.c -lsetupapi -ld3d11 -ldxgi -lruntimeobject -ldwmapi -lgdi32 -luser32 -lwinmm -lavrt -ladvapi32 -lole32 -luuid
+
+nt-vsock-rdp.exe: src/nt_vsock_rdp.c
+	$(CC64) $(CFLAGS) -mwindows -o $@ $< -lws2_32
 
 nt-tsf64.dll: src/nt_tsf.c src/nt_tsf.def common/shm_video.h
 	$(CC64) $(CFLAGS) -shared -o $@ src/nt_tsf.c src/nt_tsf.def -lole32 -loleaut32 -ladvapi32 -luser32 -luuid

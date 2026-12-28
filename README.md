@@ -7,6 +7,7 @@ Windows guest session agent for [NT-Seamless](https://github.com/PenguinTruck/nt
 | Binary | Role |
 |---|---|
 | `nt-shm-agent.exe` | Interactive user-session agent: per-HWND Windows Graphics Capture (WGC) into IVSHMEM ring slots, high-frequency `SendInput` / Z-order / lazy cursor-park injection, WASAPI `IAudioClient3` low-latency loopback + mic bridge, and live geometry/alpha metadata. |
+| `nt-vsock-rdp.exe` | Lightweight boot-time `SYSTEM` relay forwarding VirtIO `AF_VSOCK` port 3389 ↔ `127.0.0.1:3389` (stock `TermService`), enabling IP-less / `--no-net` RAIL without any `TermService` DLL injection. |
 | `nt-tsf64.dll` / `nt-tsf32.dll` | 64-bit and WoW64 32-bit Windows Text Services Framework (TSF) COM Text Input Processor (TIP) bridging Linux IME composition & commit text into Win32, UWP/WinUI3, and Electron apps. |
 | `nt-video-agent.exe` | Legacy TCP/GDI window capture fallback agent. |
 | `nt-agent.exe` | Minimal Win32 window-list & bitmap prototype agent. |

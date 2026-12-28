@@ -4,11 +4,11 @@ LAYER="${1:-dev1}"
 VM="nt-${LAYER}"
 DIR="$(cd "$(dirname "$0")/.." DIR="$(cd "$(dirname "$0")" && pwd)"DIR="$(cd "$(dirname "$0")" && pwd)" pwd)"
 
-make -C "$DIR" nt-shm-agent.exe nt-tsf64.dll nt-tsf32.dll
+make -C "$DIR" nt-shm-agent.exe nt-vsock-rdp.exe nt-tsf64.dll nt-tsf32.dll
 
 "${NT_LAYER_SH:-$HOME/vms/nt-base/nt-layer.sh}" exec "$LAYER" '
 Disable-ScheduledTask -TaskName NTVideoAgent -EA SilentlyContinue | Out-Null
-Stop-Process -Name nt-video-agent,nt-shm-agent -Force -EA SilentlyContinue
+Stop-Process -Name nt-video-agent,nt-shm-agent,nt-vsock-rdp -Force -EA SilentlyContinue
 New-Item -ItemType Directory -Force -Path C:\nt-seamless | Out-Null
 # Move any loaded TSF DLLs aside so Windows lets us replace them without reboot
 foreach ($f in @("nt-tsf64.dll", "nt-tsf32.dll")) {
@@ -22,13 +22,14 @@ Get-ChildItem C:\nt-seamless\nt-tsf*.old.* -EA SilentlyContinue | Remove-Item -F
 exit 0
 ' >/dev/null
 
-python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
+python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-vsock-rdp.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
 import sys, subprocess, json, base64, os
 vm = sys.argv[1]
 files = [
     (sys.argv[2], r'C:\nt-seamless\nt-shm-agent.exe'),
-    (sys.argv[3], r'C:\nt-seamless\nt-tsf64.dll'),
-    (sys.argv[4], r'C:\nt-seamless\nt-tsf32.dll'),
+    (sys.argv[3], r'C:\nt-seamless\nt-vsock-rdp.exe'),
+    (sys.argv[4], r'C:\nt-seamless\nt-tsf64.dll'),
+    (sys.argv[5], r'C:\nt-seamless\nt-tsf32.dll'),
 ]
 def qga(payload):
     out = subprocess.check_output(['virsh', '-c', 'qemu:///system', 'qemu-agent-command', vm, json.dumps(payload)], text=True)
@@ -55,7 +56,9 @@ $p64 = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -Argument
 $p32 = Start-Process -FilePath "$env:SystemRoot\SysWOW64\regsvr32.exe" -ArgumentList "/s","C:\nt-seamless\nt-tsf32.dll" -Wait -PassThru
 Write-Host ("regsvr32 x64=" + $p64.ExitCode + " x86=" + $p32.ExitCode)
 
+schtasks /Create /TN "NTVsockRdpRelay" /TR "C:\nt-seamless\nt-vsock-rdp.exe" /SC ONSTART /RU SYSTEM /RL HIGHEST /F | Out-Null
+schtasks /Run /TN "NTVsockRdpRelay" 2>$null | Out-Null
 schtasks /Create /TN "NTShmAgent" /TR "C:\nt-seamless\nt-shm-agent.exe" /SC ONLOGON /RU dev /RP dev /IT /RL HIGHEST /F | Out-Null
 schtasks /Run /TN "NTShmAgent" 2>$null | Out-Null
 '
-echo "Deployed nt-shm-agent.exe + nt-tsf64/32.dll on ${VM}"
+echo "Deployed nt-shm-agent.exe + nt-vsock-rdp.exe + nt-tsf64/32.dll on ${VM}"
