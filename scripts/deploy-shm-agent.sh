@@ -4,7 +4,7 @@ LAYER="${1:-dev1}"
 VM="nt-${LAYER}"
 DIR="$(cd "$(dirname "$0")/.." DIR="$(cd "$(dirname "$0")" && pwd)"DIR="$(cd "$(dirname "$0")" && pwd)" pwd)"
 
-make -C "$DIR" nt-shm-agent.exe nt-vsock-rdp.exe nt-tsf64.dll nt-tsf32.dll
+make -C "$DIR" nt-shm-agent.exe nt-vsock-rdp.exe nt-url-open.exe nt-tsf64.dll nt-tsf32.dll
 
 "${NT_LAYER_SH:-$HOME/vms/nt-base/nt-layer.sh}" exec "$LAYER" '
 Disable-ScheduledTask -TaskName NTVideoAgent -EA SilentlyContinue | Out-Null
@@ -22,14 +22,15 @@ Get-ChildItem C:\nt-seamless\nt-tsf*.old.* -EA SilentlyContinue | Remove-Item -F
 exit 0
 ' >/dev/null
 
-python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-vsock-rdp.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
+python3 - "$VM" "$DIR/nt-shm-agent.exe" "$DIR/nt-vsock-rdp.exe" "$DIR/nt-url-open.exe" "$DIR/nt-tsf64.dll" "$DIR/nt-tsf32.dll" <<'PY'
 import sys, subprocess, json, base64, os
 vm = sys.argv[1]
 files = [
     (sys.argv[2], r'C:\nt-seamless\nt-shm-agent.exe'),
     (sys.argv[3], r'C:\nt-seamless\nt-vsock-rdp.exe'),
-    (sys.argv[4], r'C:\nt-seamless\nt-tsf64.dll'),
-    (sys.argv[5], r'C:\nt-seamless\nt-tsf32.dll'),
+    (sys.argv[4], r'C:\nt-seamless\nt-url-open.exe'),
+    (sys.argv[5], r'C:\nt-seamless\nt-tsf64.dll'),
+    (sys.argv[6], r'C:\nt-seamless\nt-tsf32.dll'),
 ]
 def qga(payload):
     out = subprocess.check_output(['virsh', '-c', 'qemu:///system', 'qemu-agent-command', vm, json.dumps(payload)], text=True)
@@ -56,9 +57,27 @@ $p64 = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -Argument
 $p32 = Start-Process -FilePath "$env:SystemRoot\SysWOW64\regsvr32.exe" -ArgumentList "/s","C:\nt-seamless\nt-tsf32.dll" -Wait -PassThru
 Write-Host ("regsvr32 x64=" + $p64.ExitCode + " x86=" + $p32.ExitCode)
 
+# Register NT-Seamless Linux Browser (http/https/mailto -> Linux xdg-open via AF_VSOCK:5680)
+New-Item -Path "HKLM:\SOFTWARE\Classes\NTSeamlessURL\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\NTSeamlessURL" -Name "(default)" -Value "NT-Seamless Linux Browser URL"
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\NTSeamlessURL" -Name "URL Protocol" -Value ""
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Classes\NTSeamlessURL\shell\open\command" -Name "(default)" -Value '"C:\nt-seamless\nt-url-open.exe" "%1"'
+$cap = "HKLM:\SOFTWARE\Clients\StartMenuInternet\NTSeamlessBrowser\Capabilities"
+New-Item -Path "$cap\URLAssociations" -Force | Out-Null
+New-Item -Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\NTSeamlessBrowser\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\NTSeamlessBrowser" -Name "(default)" -Value "NT-Seamless Linux Browser"
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Clients\StartMenuInternet\NTSeamlessBrowser\shell\open\command" -Name "(default)" -Value '"C:\nt-seamless\nt-url-open.exe"'
+Set-ItemProperty -Path $cap -Name "ApplicationName" -Value "NT-Seamless Linux Browser"
+Set-ItemProperty -Path $cap -Name "ApplicationDescription" -Value "Open web links directly in the Linux host default browser via AF_VSOCK"
+Set-ItemProperty -Path "$cap\URLAssociations" -Name "http" -Value "NTSeamlessURL"
+Set-ItemProperty -Path "$cap\URLAssociations" -Name "https" -Value "NTSeamlessURL"
+Set-ItemProperty -Path "$cap\URLAssociations" -Name "mailto" -Value "NTSeamlessURL"
+New-Item -Path "HKLM:\SOFTWARE\RegisteredApplications" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\RegisteredApplications" -Name "NTSeamlessBrowser" -Value "Software\Clients\StartMenuInternet\NTSeamlessBrowser\Capabilities"
+
 schtasks /Create /TN "NTVsockRdpRelay" /TR "C:\nt-seamless\nt-vsock-rdp.exe" /SC ONSTART /RU SYSTEM /RL HIGHEST /F | Out-Null
 schtasks /Run /TN "NTVsockRdpRelay" 2>$null | Out-Null
 schtasks /Create /TN "NTShmAgent" /TR "C:\nt-seamless\nt-shm-agent.exe" /SC ONLOGON /RU dev /RP dev /IT /RL HIGHEST /F | Out-Null
 schtasks /Run /TN "NTShmAgent" 2>$null | Out-Null
 '
-echo "Deployed nt-shm-agent.exe + nt-vsock-rdp.exe + nt-tsf64/32.dll on ${VM}"
+echo "Deployed nt-shm-agent.exe + nt-vsock-rdp.exe + nt-url-open.exe + nt-tsf64/32.dll on ${VM}"
