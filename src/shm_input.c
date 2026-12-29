@@ -36,12 +36,31 @@ static HWND create_cursor_park_window(void) {
     return h;
 }
 
+static HWND create_focus_sink_window(void) {
+    WNDCLASSW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = park_wnd_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"NTSeamlessFocusSink";
+    RegisterClassW(&wc);
+    /* Offscreen 0x0 non-topmost non-layered tool window: receives foreground ONLY when
+     * the user switches to a Linux window so Windows apps cleanly receive WM_ACTIVATE(WA_INACTIVE)
+     * & WM_NCACTIVATE(FALSE) without any taskbar button, Alt+Tab entry, or overlay footprint. */
+    HWND h = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        wc.lpszClassName, L"", WS_POPUP,
+        -32000, -32000, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    if (h) ShowWindow(h, SW_SHOWNA);
+    return h;
+}
+
 DWORD WINAPI input_thread_proc(LPVOID arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     /* Lazily created ONLY if client explicitly uses --cursor-park window (zero TOPMOST/LAYERED
      * overlay footprint in monitor or none modes for strict anti-cheat hygiene). */
     HWND park_hwnd = NULL;
+    HWND focus_sink_hwnd = NULL;
     int cursor_parked = 0;
 
     uint32_t sendinput_moves = 0;
@@ -106,12 +125,37 @@ DWORD WINAPI input_thread_proc(LPVOID arg) {
 
             if (ev.kind == NT_SHM_MOUSE_RAISE) {
                 HWND target = (HWND)(uintptr_t)(uint32_t)ev.x;
+                if (!target && ev.data == 0) {
+                    /* User focused a Linux window: deactivate the current Windows foreground window */
+                    HWND fg = GetForegroundWindow();
+                    if (fg && fg != focus_sink_hwnd) {
+                        HWND hShell = GetShellWindow();
+                        HWND hSink = (hShell && IsWindow(hShell)) ? hShell : NULL;
+                        if (!hSink) {
+                            if (!focus_sink_hwnd) focus_sink_hwnd = create_focus_sink_window();
+                            hSink = focus_sink_hwnd;
+                        }
+                        if (hSink && fg != hSink && !SetForegroundWindow(hSink)) {
+                            DWORD fg_tid = GetWindowThreadProcessId(fg, NULL);
+                            DWORD my_tid = GetCurrentThreadId();
+                            if (fg_tid && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, TRUE)) {
+                                SetForegroundWindow(hSink);
+                                AttachThreadInput(my_tid, fg_tid, FALSE);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (target && IsWindow(target) && IsWindowVisible(target) && !IsIconic(target)) {
                     if (!is_already_top_normal_win(target)) {
                         SetWindowPos(target, HWND_TOP, 0, 0, 0, 0,
                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     }
-                    if (ev.data != 0 && GetForegroundWindow() != target) {
+                    /* Never yank focus away from an owned child/overlay window (e.g. WMP floating
+                     * transport bar or floating tool palette) back to its owner on intra-app clicks! */
+                    HWND fg = GetForegroundWindow();
+                    int same_family = (fg == target) || (fg && GetWindow(fg, GW_OWNER) == target);
+                    if (ev.data != 0 && !same_family) {
                         SetForegroundWindow(target);
                     }
                 }
