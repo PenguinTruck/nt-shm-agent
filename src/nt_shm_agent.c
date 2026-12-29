@@ -253,6 +253,16 @@ typedef struct {
     int               has_norm_margins;
     int               wgc_ml, wgc_mt, wgc_mr, wgc_mb; /* DWM insets when WGC session was created */
     int               wgc_zoomed;                     /* IsZoomed() when WGC session was created */
+    /* In-flight async resize coalescing (prevents SWP_ASYNCWINDOWPOS FIFO backlog) */
+    int               swp_in_flight;
+    int               pre_swp_vw, pre_swp_vh;
+    int               sent_vw, sent_vh;
+    DWORD             sent_swp_ms;
+    /* Debounced DWM inset tracking & post-resize WGC visual-tree rebind */
+    int               inset_chg_ticks;
+    int               zoom_wait_ticks;
+    int               resize_dirty;
+    DWORD             last_resize_ms;
 } CaptureSlot;
 
 static CaptureSlot g_slots[NT_SHM_MAX_SLOTS];
@@ -1368,6 +1378,18 @@ static void get_visible_rect(HWND hwnd, RECT *out_vis, RECT *out_full) {
     if (out_vis->bottom > out_full->bottom) out_vis->bottom = out_full->bottom;
 }
 
+/* Validate DWM extended frame insets against 1ms GetWindowRect vs DWMWA_EXTENDED_FRAME_BOUNDS
+ * races during live async move/resize (where full.bottom leads vis.bottom by delta-Y, creating
+ * bogus margins like (9,0,9,10), (9,0,9,0), or (0,0,0,52)).
+ * Standard Win10/11 DWM frames are (0,0,0,0) borderless, (B,0,B,B) normal, or (B,B,B,B) maximized. */
+static int is_valid_dwm_inset(int ml, int mt, int mr, int mb) {
+    if (ml != mr || ml < 0 || ml > 32 || mt < 0 || mt > 32 || mb < 0 || mb > 32)
+        return 0;
+    if (ml == 0)
+        return (mt == 0 && mb == 0);
+    return (mb == ml && (mt == 0 || mt == ml));
+}
+
 static void apply_desired_geom_for_slot(CaptureSlot *cs) {
     HWND hwnd = (HWND)(uintptr_t)cs->hwnd;
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
@@ -1392,6 +1414,9 @@ static void apply_desired_geom_for_slot(CaptureSlot *cs) {
             cs->pending_gen  = gen;
             cs->swp_issued   = 0;
             cs->stable_ticks = 0;
+            if (cs->resize_dirty) {
+                cs->last_resize_ms = GetTickCount();
+            }
             dtelem("WIN_DESIRED_GEN hwnd=0x%x gen=%u target=(%d,%d %dx%d) max=%u",
                    cs->hwnd, gen, cs->target_x, cs->target_y, cs->target_w, cs->target_h,
                    (cs->target_flags & NT_SHM_STATE_MAXIMIZED) ? 1u : 0u);
@@ -1403,17 +1428,26 @@ static void apply_desired_geom_for_slot(CaptureSlot *cs) {
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &raw_vis, sizeof(raw_vis)))) {
         raw_vis = full;
     }
+    int cur_fw = full.right - full.left;
+    int cur_fh = full.bottom - full.top;
+    if (cs->swp_in_flight) {
+        DWORD now_ms = GetTickCount();
+        int frame_reached = (abs(cs->last_w - cs->sent_vw) <= 4 && abs(cs->last_h - cs->sent_vh) <= 4);
+        int frame_changed = (cs->last_w != cs->pre_swp_vw || cs->last_h != cs->pre_swp_vh);
+        if (frame_reached || frame_changed || (now_ms - cs->sent_swp_ms) >= 120) {
+            cs->swp_in_flight = 0;
+        }
+    }
+
     int zoomed = IsZoomed(hwnd) ? 1 : 0;
     if (!zoomed) {
         /* Guard against 1-frame SWP_ASYNCWINDOWPOS / drag race where GetWindowRect leads
-         * DWMWA_EXTENDED_FRAME_BOUNDS, producing huge asymmetric bogus margins! */
+         * DWMWA_EXTENDED_FRAME_BOUNDS, producing asymmetric or vertical-lagged bogus margins! */
         int rml = raw_vis.left - full.left;
         int rmt = raw_vis.top - full.top;
         int rmr = full.right - raw_vis.right;
         int rmb = full.bottom - raw_vis.bottom;
-        if (rml == rmr && rml >= 0 && rml <= 32 &&
-            rmt >= 0 && rmt <= 32 && rmb >= 0 && rmb <= 32 &&
-            (rmt == 0 || rmt == rmb)) {
+        if (is_valid_dwm_inset(rml, rmt, rmr, rmb)) {
             cs->norm_ml = rml;
             cs->norm_mt = rmt;
             cs->norm_mr = rmr;
@@ -1437,6 +1471,7 @@ static void apply_desired_geom_for_slot(CaptureSlot *cs) {
             }
             ShowWindowAsync(hwnd, SW_MAXIMIZE);
             cs->swp_issued = 1;
+            cs->swp_in_flight = 0;
             dtelem("WIN_APPLY_MAX hwnd=0x%x gen=%u", cs->hwnd, cs->pending_gen);
         }
     } else {
@@ -1444,6 +1479,7 @@ static void apply_desired_geom_for_slot(CaptureSlot *cs) {
             if (cs->swp_issued == 0) {
                 ShowWindowAsync(hwnd, SW_RESTORE);
                 cs->swp_issued = 1;
+                cs->swp_in_flight = 0;
                 dtelem("WIN_APPLY_RESTORE hwnd=0x%x gen=%u", cs->hwnd, cs->pending_gen);
             }
         } else if (cs->swp_issued != 2) {
@@ -1455,17 +1491,31 @@ static void apply_desired_geom_for_slot(CaptureSlot *cs) {
             int fy = cs->target_y - mt;
             int fw = cs->target_w + ml + mr;
             int fh = cs->target_h + mt + mb;
-            int cur_fw = full.right - full.left;
-            int cur_fh = full.bottom - full.top;
             UINT swp_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-            if (fw == cur_fw && fh == cur_fh) {
+            int is_resize = (fw != cur_fw || fh != cur_fh);
+            if (!is_resize) {
                 /* Pure translation: never trigger spurious WM_SIZE / Vulkan swapchain recreate! */
                 swp_flags |= SWP_NOSIZE;
+            }
+            if (cs->swp_in_flight) {
+                /* Coalesce rapid resize requests while previous SWP_ASYNCWINDOWPOS is still in flight
+                 * so slow-repainting apps NEVER accumulate a multi-second FIFO backlog! */
+                return;
             }
             SetWindowPos(hwnd, NULL, fx, fy, fw, fh, swp_flags);
             cs->swp_issued = 2;
             cs->swp_frames = 0;
             cs->stable_ticks = 0;
+            if (is_resize) {
+                cs->swp_in_flight = 1;
+                cs->pre_swp_vw = cs->last_w;
+                cs->pre_swp_vh = cs->last_h;
+                cs->sent_vw = cs->target_w;
+                cs->sent_vh = cs->target_h;
+                cs->sent_swp_ms = GetTickCount();
+                cs->resize_dirty = 1;
+                cs->last_resize_ms = cs->sent_swp_ms;
+            }
             dtelem("WIN_APPLY_SWP hwnd=0x%x gen=%u vis=(%d,%d %dx%d) full=(%d,%d %dx%d) m=(%d,%d,%d,%d)",
                    cs->hwnd, cs->pending_gen, cs->target_x, cs->target_y, cs->target_w, cs->target_h,
                    fx, fy, fw, fh, ml, mt, mr, mb);
@@ -1604,6 +1654,13 @@ static void publish_frame_to_shm(int slot_idx, CaptureSlot *cs,
                IsZoomed(hw) ? 1 : 0, IsIconic(hw) ? 1 : 0);
     }
 
+    if (cs->last_w > 0 && cs->last_h > 0 && (cs->last_w != vw || cs->last_h != vh)) {
+        cs->resize_dirty = 1;
+        cs->last_resize_ms = GetTickCount();
+    } else if (cs->resize_dirty && (cs->last_x != win_x || cs->last_y != win_y)) {
+        cs->last_resize_ms = GetTickCount();
+    }
+
     cs->last_w = vw; cs->last_h = vh;
     cs->last_x = win_x; cs->last_y = win_y;
 }
@@ -1711,20 +1768,58 @@ static void poll_wgc_slot(int idx, CaptureSlot *cs) {
     int mb = full.bottom - vis.bottom;
     int zoomed = IsZoomed(hwnd) ? 1 : 0;
 
-    /* Windows DWM binds a GraphicsCaptureItem's frame-inset transform at CreateForWindow() time.
-     * Whenever DWM's actual frame insets (ml, mt, mr, mb) or maximize state change (maximize/restore,
-     * per-monitor DPI switch, fullscreen/borderless toggle), recreate the WGC session so DWM re-binds
-     * the exact current geometry with zero hardcoded pixel offsets or heuristics.
-     * Guard against 1ms SWP_ASYNCWINDOWPOS race (GetWindowRect ahead of DWMWA_EXTENDED_FRAME_BOUNDS)
-     * which produces asymmetric horizontal insets (ml != mr). */
+    /* Windows DWM binds a GraphicsCaptureItem's frame-inset and owned-window visual offsets at
+     * CreateForWindow() time.
+     * 1) Whenever maximize state changes (once DWM inset settles) or a valid DWM inset change
+     *    persists across 5 stable ticks (per-monitor DPI switch, fullscreen/borderless toggle),
+     *    recreate the WGC session. Strict is_valid_dwm_inset() + debounce prevents spurious
+     *    mid-drag/mid-resize recreates from 1ms GetWindowRect vs DWMWA_EXTENDED_FRAME_BOUNDS races.
+     * 2) After ANY resize settles (~180ms unchanged, no in-flight SWP, mouse released), flush
+     *    deferred Win32 child layout and rebind the WGC session ONCE so Windows 11 DWM recomputes
+     *    exact 0px relative offsets for owned layered/popup child visuals (fixes top/left-edge
+     *    resize clipping across all Win32/DWM apps without mid-drag stutter). */
     int inset_changed = (ml != cs->wgc_ml || mt != cs->wgc_mt || mr != cs->wgc_mr || mb != cs->wgc_mb);
-    int inset_valid   = (ml == mr && ml >= 0 && mt >= 0 && mb >= 0 && (mt == 0 || mt == mb));
-    if (zoomed != cs->wgc_zoomed || (inset_changed && inset_valid)) {
+    int inset_valid   = is_valid_dwm_inset(ml, mt, mr, mb);
+    int do_recreate   = 0;
+    if (zoomed != cs->wgc_zoomed) {
+        if (inset_valid || ++cs->zoom_wait_ticks >= 15) {
+            do_recreate = 1;
+        }
+    } else {
+        cs->zoom_wait_ticks = 0;
+        if (inset_changed && inset_valid &&
+            cs->pending_gen <= cs->applied_gen && !cs->swp_in_flight) {
+            if (++cs->inset_chg_ticks >= 5) {
+                do_recreate = 1;
+            }
+        } else {
+            cs->inset_chg_ticks = 0;
+        }
+    }
+    if (do_recreate) {
+        cs->zoom_wait_ticks = 0;
+        cs->inset_chg_ticks = 0;
+        cs->resize_dirty    = 0;
         dtelem("WGC_RECREATE hwnd=0x%x zoomed=%d->%d inset=(%d,%d,%d,%d)->(%d,%d,%d,%d) vis=(%ld,%ld %dx%d)",
                cs->hwnd, cs->wgc_zoomed, zoomed,
                cs->wgc_ml, cs->wgc_mt, cs->wgc_mr, cs->wgc_mb,
                ml, mt, mr, mb,
                vis.left, vis.top, vw, vh);
+        release_slot_wgc(cs);
+        start_wgc_for_slot(cs);
+        return;
+    }
+
+    if (cs->resize_dirty &&
+        cs->last_w > 0 && cs->last_w == vw && cs->last_h == vh &&
+        cs->pending_gen <= cs->applied_gen && !cs->swp_in_flight &&
+        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 &&
+        (GetTickCount() - cs->last_resize_ms) >= 180) {
+        cs->resize_dirty    = 0;
+        cs->inset_chg_ticks = 0;
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        dtelem("WGC_POST_RESIZE_REBIND hwnd=0x%x vis=(%ld,%ld %dx%d) inset=(%d,%d,%d,%d)",
+               cs->hwnd, vis.left, vis.top, vw, vh, ml, mt, mr, mb);
         release_slot_wgc(cs);
         start_wgc_for_slot(cs);
         return;
@@ -1759,6 +1854,9 @@ static void poll_wgc_slot(int idx, CaptureSlot *cs) {
                 __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&g_hdr->global_frame_seq, 1u, __ATOMIC_RELEASE);
                 if (pos_chg) {
+                    if (cs->resize_dirty) {
+                        cs->last_resize_ms = GetTickCount();
+                    }
                     dtelem("WIN_RECT_CHG hwnd=0x%x vis=(%ld,%ld %dx%d) full=(%ld,%ld %ldx%ld) zoomed=%d iconic=%d (pos-only)",
                            cs->hwnd, vis.left, vis.top, vw, vh, full.left, full.top,
                            full.right - full.left, full.bottom - full.top,
