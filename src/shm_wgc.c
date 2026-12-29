@@ -305,6 +305,23 @@ int start_wgc_for_slot(CaptureSlot *cs) {
     return 0;
 }
 
+static BOOL CALLBACK nudge_owned_dwm_cb(HWND h, LPARAM lp) {
+    HWND owner = (HWND)(uintptr_t)lp;
+    if (h == owner || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    if (GetWindow(h, GW_OWNER) != owner) return TRUE;
+    RECT rc;
+    if (!GetWindowRect(h, &rc)) return TRUE;
+    /* Force Windows 11 DWM (dwmcore.dll) to recompute the owned CWindowNode's owner-relative
+     * visual offset after top/left-edge resize where the owner moved while the owned window
+     * stayed at the same screen coordinate (otherwise DWM keeps the stale offset even across
+     * WGC session recreation!). SWP_NOSIZE avoids re-triggering resize_dirty. */
+    SetWindowPos(h, NULL, rc.left + 1, rc.top + 1, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    SetWindowPos(h, NULL, rc.left, rc.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    return TRUE;
+}
+
 void poll_wgc_slot(int idx, CaptureSlot *cs) {
     HWND hwnd = (HWND)(uintptr_t)cs->hwnd;
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
@@ -369,6 +386,7 @@ void poll_wgc_slot(int idx, CaptureSlot *cs) {
         cs->resize_dirty    = 0;
         cs->inset_chg_ticks = 0;
         RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        EnumWindows(nudge_owned_dwm_cb, (LPARAM)(uintptr_t)hwnd);
         dtelem("WGC_POST_RESIZE_REBIND hwnd=0x%x vis=(%ld,%ld %dx%d) inset=(%d,%d,%d,%d)",
                cs->hwnd, vis.left, vis.top, vw, vh, ml, mt, mr, mb);
         release_slot_wgc(cs);
