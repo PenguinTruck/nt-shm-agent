@@ -578,16 +578,19 @@ static void refresh_whitelist_verdicts(void) {
     static DWORD    s_last_ms = 0;
     static uint32_t s_last_eseq = 0xFFFFFFFFu;
     static uint32_t s_last_qseq = 0xFFFFFFFFu;
+    static uint32_t s_last_tseq = 0xFFFFFFFFu;
     static uint32_t s_logged_blocked[32];
     static int      s_logged_blocked_cnt = 0;
     if (!g_hdr) return;
 
     uint32_t eseq = __atomic_load_n(&g_hdr->whitelist.exe_seq, __ATOMIC_ACQUIRE);
     uint32_t qseq = __atomic_load_n(&g_hdr->whitelist.query_seq, __ATOMIC_ACQUIRE);
+    uint32_t tseq = __atomic_load_n(&g_hdr->target_seq, __ATOMIC_ACQUIRE);
     DWORD now = GetTickCount();
-    if (eseq == s_last_eseq && qseq == s_last_qseq && (now - s_last_ms < 100)) return;
+    if (eseq == s_last_eseq && qseq == s_last_qseq && tseq == s_last_tseq && (now - s_last_ms < 100)) return;
     s_last_eseq = eseq;
     s_last_qseq = qseq;
+    s_last_tseq = tseq;
     s_last_ms = now;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
