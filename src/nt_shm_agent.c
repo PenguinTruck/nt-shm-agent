@@ -125,17 +125,15 @@ static int open_ivshmem(void) {
                     __atomic_load_n(&g_hdr->version, __ATOMIC_ACQUIRE) == NT_SHM_VERSION);
     memset((void *)g_hdr->desired, 0, sizeof(g_hdr->desired));
     memset((void *)&g_hdr->ime, 0, sizeof(g_hdr->ime));
-    if (same_abi) {
-        g_hdr->whitelist.allowed_count = 0;
-        g_hdr->whitelist.blocked_count = 0;
-    } else {
+    if (!same_abi) {
         memset((void *)&g_hdr->whitelist, 0, sizeof(g_hdr->whitelist));
     }
     memset((void *)&g_hdr->cursor, 0, sizeof(g_hdr->cursor));
     g_hdr->last_down_seq = 0;
     g_hdr->last_down_hwnd = 0;
     g_hdr->last_down_ht = 0;
-    g_hdr->agent_pid = GetCurrentProcessId();
+    /* Keep agent_pid unpublished until refresh_whitelist_verdicts() populates allowed_app_names[]
+     * so nt-rail never observes a freshly-restarted agent with allowed_count == 0! */
     __atomic_store_n(&g_hdr->input_read_idx,
                      __atomic_load_n(&g_hdr->input_write_idx, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
@@ -293,6 +291,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     HANDLE hInp = CreateThread(NULL, 0, input_thread_proc, NULL, 0, NULL);
     if (hInp) CloseHandle(hInp);
     logmsg("[shm] High-frequency SHM input thread started (1000Hz ring)");
+
+    /* Populate whitelist + allowed_app_names[] BEFORE announcing agent_pid to Linux */
+    refresh_whitelist_verdicts();
+    __atomic_store_n(&g_hdr->agent_pid, GetCurrentProcessId(), __ATOMIC_RELEASE);
 
     for (;;) {
         __atomic_add_fetch(&g_hdr->agent_heartbeat, 1u, __ATOMIC_RELAXED);
