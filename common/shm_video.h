@@ -259,4 +259,41 @@ typedef struct {
 _Static_assert(sizeof(NtShmHeader) <= NT_SHM_HEADER_BYTES, "NtShmHeader exceeds 64KB");
 #endif
 
+/*
+ * Live Native Windows Taskbar Icon Sync Table (108 KB in spare tail @ 124 MB)
+ *   0x07C00000 .. 0x07C20000 : NtShmIconTable (12 slots x 48x48 straight ARGB32)
+ * Polled every 500ms by nt-shm-agent using native Windows 11 taskbar fallback chain:
+ *   1. Shell/AppUserModel host icon (e.g. CabinetWClass -> explorer.exe index 0)
+ *   2. Dynamic WM_GETICON (ICON_BIG -> ICON_SMALL2 -> ICON_SMALL)
+ *   3. Window class icon (GCLP_HICON -> GCLP_HICONSM)
+ *   4. Executable embedded icon (ExtractIconExW index 0; resolves UWP CoreWindow PID)
+ */
+#define NT_ICON_SHM_OFFSET   (124u * 1024u * 1024u) /* 0x07C00000 */
+#define NT_ICON_MAGIC        0x4E544943u            /* "NTIC" */
+#define NT_ICON_VERSION      1u
+#define NT_ICON_DIM          48u
+#define NT_ICON_MAX_PIXELS   (NT_ICON_DIM * NT_ICON_DIM)
+
+typedef struct {
+    volatile uint32_t seq;      /* Seqlock: odd = Windows writing, even = stable */
+    volatile uint32_t hwnd;     /* Windows HWND */
+    volatile uint32_t width;    /* 1..48 */
+    volatile uint32_t height;   /* 1..48 */
+    volatile uint32_t hash;     /* FNV-1a 32-bit hash of straight ARGB32 pixels */
+    volatile uint32_t reserved;
+    uint32_t pixels[NT_ICON_MAX_PIXELS]; /* Straight 0xAARRGGBB for X11 _NET_WM_ICON */
+} NtShmIconSlot;
+
+typedef struct {
+    volatile uint32_t magic;        /* NT_ICON_MAGIC */
+    volatile uint32_t version;      /* NT_ICON_VERSION */
+    volatile uint32_t global_seq;   /* Incremented whenever any slot icon changes */
+    volatile uint32_t reserved;
+    NtShmIconSlot slots[NT_SHM_MAX_SLOTS];
+} NtShmIconTable;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(NT_ICON_SHM_OFFSET + sizeof(NtShmIconTable) <= NT_SHM_TOTAL_BYTES, "NtShmIconTable exceeds 128MB");
+#endif
+
 #endif

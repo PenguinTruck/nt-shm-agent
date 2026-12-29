@@ -7,7 +7,7 @@ ALL_TARGETS := nt-shm-agent.exe nt-vsock-rdp.exe nt-url-open.exe nt-tsf64.dll nt
 all: $(ALL_TARGETS)
 
 nt-shm-agent.exe: src/nt_shm_agent.c src/nt_audio_win.c src/nt_audio_win.h common/audio_dsp.c common/audio_dsp.h common/shm_video.h common/shm_audio.h
-	$(CC64) $(CFLAGS) -mwindows -o $@ src/nt_shm_agent.c src/nt_audio_win.c common/audio_dsp.c -lsetupapi -ld3d11 -ldxgi -lruntimeobject -ldwmapi -lgdi32 -luser32 -lwinmm -lavrt -ladvapi32 -lole32 -luuid
+	$(CC64) $(CFLAGS) -mwindows -o $@ src/nt_shm_agent.c src/nt_audio_win.c common/audio_dsp.c -lsetupapi -ld3d11 -ldxgi -lruntimeobject -ldwmapi -lgdi32 -luser32 -lshell32 -lwinmm -lavrt -ladvapi32 -lole32 -luuid
 
 nt-vsock-rdp.exe: src/nt_vsock_rdp.c
 	$(CC64) $(CFLAGS) -mwindows -o $@ $< -lws2_32
