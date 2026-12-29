@@ -348,10 +348,18 @@ static int open_ivshmem(void) {
 
     g_shm_base = (uint8_t *)mm.ptr;
     g_hdr = (NtShmHeader *)g_shm_base;
-    /* Clear control tables (prevents stale bytes from previous SHM version or crashed sessions) */
+    /* Clear control tables (prevents stale bytes from previous SHM version or crashed sessions),
+     * while preserving Linux-written whitelist.exe_names/exe_count across agent hot-restarts. */
+    int same_abi = (__atomic_load_n(&g_hdr->magic, __ATOMIC_ACQUIRE) == NT_SHM_MAGIC &&
+                    __atomic_load_n(&g_hdr->version, __ATOMIC_ACQUIRE) == NT_SHM_VERSION);
     memset((void *)g_hdr->desired, 0, sizeof(g_hdr->desired));
     memset((void *)&g_hdr->ime, 0, sizeof(g_hdr->ime));
-    memset((void *)&g_hdr->whitelist, 0, sizeof(g_hdr->whitelist));
+    if (same_abi) {
+        g_hdr->whitelist.allowed_count = 0;
+        g_hdr->whitelist.blocked_count = 0;
+    } else {
+        memset((void *)&g_hdr->whitelist, 0, sizeof(g_hdr->whitelist));
+    }
     memset((void *)&g_hdr->cursor, 0, sizeof(g_hdr->cursor));
     g_hdr->last_down_seq = 0;
     g_hdr->last_down_hwnd = 0;
@@ -687,14 +695,26 @@ static void refresh_whitelist_verdicts(void) {
     ctx.procs = procs;
     ctx.nproc = nproc;
 
-    uint32_t qh = __atomic_load_n(&g_hdr->whitelist.query_hwnd, __ATOMIC_ACQUIRE);
-    if (qh) wl_add_hwnd(&ctx, (HWND)(uintptr_t)qh);
+    /* Any HWND already accepted/mapped by Linux into target_hwnds[] (e.g. --allow-all / --attach
+     * mode, or after an agent hot-restart) must always publish its real exe name in
+     * allowed_app_names[] so Linux WM_CLASS + taskbar icons never degrade to nt-win-nt-rail! */
     uint32_t tcnt = __atomic_load_n(&g_hdr->target_count, __ATOMIC_ACQUIRE);
     if (tcnt > NT_SHM_MAX_SLOTS) tcnt = NT_SHM_MAX_SLOTS;
     for (uint32_t i = 0; i < tcnt; i++) {
         uint32_t th = __atomic_load_n(&g_hdr->target_hwnds[i], __ATOMIC_ACQUIRE);
-        if (th) wl_add_hwnd(&ctx, (HWND)(uintptr_t)th);
+        if (!th) continue;
+        HWND thw = (HWND)(uintptr_t)th;
+        if (!IsWindow(thw)) continue;
+        int dup = 0;
+        for (uint32_t k = 0; k < ctx.n_allowed; k++) {
+            if (ctx.allowed[k] == th) { dup = 1; break; }
+        }
+        if (!dup && ctx.n_allowed < NT_WL_MAX_HWNDS) {
+            ctx.allowed[ctx.n_allowed++] = th;
+        }
     }
+    uint32_t qh = __atomic_load_n(&g_hdr->whitelist.query_hwnd, __ATOMIC_ACQUIRE);
+    if (qh) wl_add_hwnd(&ctx, (HWND)(uintptr_t)qh);
     EnumWindows(wl_enum_wnd_cb, (LPARAM)&ctx);
 
     /* Log newly blocked non-whitelisted visible windows once */
