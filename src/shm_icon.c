@@ -218,10 +218,29 @@ static int hicon_to_argb48(HICON hicon, uint32_t *out_argb) {
     return (ok && has_visible) ? 1 : 0;
 }
 
+/* Official Windows 8/10/11 Shell AppResolver (the exact COM object explorer.exe Taskbar uses
+ * to resolve any HWND -> AppUserModelID without hardcoding window class names). */
+static const GUID CLSID_StartMenuCacheAndAppResolver_L =
+    {0x660b90c8, 0x73a9, 0x4b58, {0x8c, 0xae, 0x35, 0x5b, 0x7f, 0x55, 0x34, 0x1b}};
+static const GUID IID_IApplicationResolver2_L =
+    {0xde25675a, 0x72de, 0x44b4, {0x93, 0x73, 0x05, 0x17, 0x04, 0x50, 0xc1, 0x40}};
+
+typedef struct IApplicationResolver2_L IApplicationResolver2_L;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IApplicationResolver2_L *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IApplicationResolver2_L *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IApplicationResolver2_L *);
+    HRESULT (STDMETHODCALLTYPE *GetAppIDForShortcut)(IApplicationResolver2_L *, IShellItem *, PWSTR *);
+    HRESULT (STDMETHODCALLTYPE *GetAppIDForShortcutObject)(IApplicationResolver2_L *, IShellLinkW *, IShellItem *, PWSTR *);
+    HRESULT (STDMETHODCALLTYPE *GetAppIDForWindow)(IApplicationResolver2_L *, HWND, PWSTR *, BOOL *, BOOL *, BOOL *);
+} IApplicationResolver2Vtbl_L;
+struct IApplicationResolver2_L { const IApplicationResolver2Vtbl_L *lpVtbl; };
+
 /* Tier 1 (Official Windows 10/11 Shell Taskbar API — zero hardcoded class names):
  *   1A. SHGetPropertyStoreForWindow(PKEY_AppUserModel_RelaunchIconResource) -> PrivateExtractIconsW
- *   1B. SHGetPropertyStoreForWindow(PKEY_AppUserModel_ID) or GetApplicationUserModelId(process)
- *       -> shell:AppsFolder\<AUMID> -> IShellItemImageFactory::GetImage(48x48) */
+ *   1B. AppUserModelID from: IPropertyStore(PKEY_AppUserModel_ID) -> IApplicationResolver2::GetAppIDForWindow
+ *       -> kernel32!GetApplicationUserModelId(process), resolved via
+ *       shell:AppsFolder\<AUMID> -> IShellItemImageFactory::GetImage(48x48) */
 static int try_shell_app_model_icon(HWND hwnd, uint32_t *out_argb, char *tier_tag, size_t tag_cap) {
     WCHAR aumid[256] = {0};
     IPropertyStore *ps = NULL;
@@ -260,6 +279,25 @@ static int try_shell_app_model_icon(HWND hwnd, uint32_t *out_argb, char *tier_ta
             PropVariantClear(&pv);
         }
         IPropertyStore_Release(ps);
+    }
+
+    /* Windows 10/11 Taskbar's own AppResolver resolves Explorer, Start Menu apps, UWP, PWAs -> AUMID */
+    if (!aumid[0]) {
+        IApplicationResolver2_L *ar = NULL;
+        HRESULT hr_ar = CoCreateInstance(&CLSID_StartMenuCacheAndAppResolver_L, NULL,
+                                         CLSCTX_INPROC_SERVER, &IID_IApplicationResolver2_L,
+                                         (void **)&ar);
+        if (SUCCEEDED(hr_ar) && ar) {
+            PWSTR resolved = NULL;
+            BOOL pin_prev = FALSE, explicit_id = FALSE, emb_valid = FALSE;
+            HRESULT hr_w = ar->lpVtbl->GetAppIDForWindow(ar, hwnd, &resolved, &pin_prev, &explicit_id, &emb_valid);
+            if (SUCCEEDED(hr_w) && resolved && resolved[0]) {
+                wcsncpy(aumid, resolved, 255);
+                aumid[255] = 0;
+            }
+            if (resolved) CoTaskMemFree(resolved);
+            ar->lpVtbl->Release(ar);
+        }
     }
 
     /* Packaged MSIX/UWP processes expose their AUMID via kernel32!GetApplicationUserModelId */
@@ -307,6 +345,10 @@ static int try_shell_app_model_icon(HWND hwnd, uint32_t *out_argb, char *tier_ta
                     return 1;
                 }
             }
+        } else {
+            char aumid_utf8[96] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, aumid, -1, aumid_utf8, sizeof(aumid_utf8) - 1, NULL, NULL);
+            logmsg("[icon] AppsFolder lookup miss hwnd=0x%x aumid=%s", (unsigned)(uintptr_t)hwnd, aumid_utf8);
         }
     }
     return 0;
