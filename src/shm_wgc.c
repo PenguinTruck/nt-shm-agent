@@ -310,16 +310,21 @@ static BOOL CALLBACK nudge_owned_dwm_cb(HWND h, LPARAM lp) {
     if (h == owner || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
     if (GetWindow(h, GW_OWNER) != owner) return TRUE;
     RECT rc;
-    if (!GetWindowRect(h, &rc)) return TRUE;
-    /* Force Windows 11 DWM (dwmcore.dll) to recompute the owned CWindowNode's owner-relative
-     * visual offset after top/left-edge resize where the owner moved while the owned window
-     * stayed at the same screen coordinate (otherwise DWM keeps the stale offset even across
-     * WGC session recreation!). SWP_NOSIZE avoids re-triggering resize_dirty. */
-    SetWindowPos(h, NULL, rc.left + 1, rc.top + 1, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-    SetWindowPos(h, NULL, rc.left, rc.top, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    if (!GetWindowRect(h, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+    /* Force win32k -> dwmcore.dll to recompute this owned CWindowNode's owner-relative
+     * WGC capture offset whenever the owner's top/left origin moved while the owned window
+     * stayed at the same screen coordinate. SWP_NOSENDCHANGING | SWP_NOREDRAW prevents app
+     * coordinate-hook interference and repaint flicker, and updates the live WGC session on
+     * the very next vblank with zero WGC session recreation and zero debounce timer. */
+    const UINT flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_NOSENDCHANGING | SWP_NOREDRAW | SWP_ASYNCWINDOWPOS;
+    SetWindowPos(h, NULL, rc.left + 1, rc.top + 1, 0, 0, flags);
+    SetWindowPos(h, NULL, rc.left, rc.top, 0, 0, flags);
     return TRUE;
+}
+
+void sync_owned_dwm_offsets(HWND owner) {
+    EnumWindows(nudge_owned_dwm_cb, (LPARAM)(uintptr_t)owner);
 }
 
 void poll_wgc_slot(int idx, CaptureSlot *cs) {
@@ -336,16 +341,11 @@ void poll_wgc_slot(int idx, CaptureSlot *cs) {
     int mb = full.bottom - vis.bottom;
     int zoomed = IsZoomed(hwnd) ? 1 : 0;
 
-    /* Windows DWM binds a GraphicsCaptureItem's frame-inset and owned-window visual offsets at
-     * CreateForWindow() time.
-     * 1) Whenever maximize state changes (once DWM inset settles) or a valid DWM inset change
-     *    persists across 5 stable ticks (per-monitor DPI switch, fullscreen/borderless toggle),
-     *    recreate the WGC session. Strict is_valid_dwm_inset() + debounce prevents spurious
-     *    mid-drag/mid-resize recreates from 1ms GetWindowRect vs DWMWA_EXTENDED_FRAME_BOUNDS races.
-     * 2) After ANY resize settles (~180ms unchanged, no in-flight SWP, mouse released), flush
-     *    deferred Win32 child layout and rebind the WGC session ONCE so Windows 11 DWM recomputes
-     *    exact 0px relative offsets for owned layered/popup child visuals (fixes top/left-edge
-     *    resize clipping across all Win32/DWM apps without mid-drag stutter). */
+    /* Windows DWM binds a GraphicsCaptureItem's frame-inset at CreateForWindow() time.
+     * Whenever maximize state changes (once DWM inset settles) or a valid DWM inset change
+     * persists across 5 stable ticks (per-monitor DPI switch, fullscreen/borderless toggle),
+     * recreate the WGC session. Strict is_valid_dwm_inset() + debounce prevents spurious
+     * mid-drag/mid-resize recreates from 1ms GetWindowRect vs DWMWA_EXTENDED_FRAME_BOUNDS races. */
     int inset_changed = (ml != cs->wgc_ml || mt != cs->wgc_mt || mr != cs->wgc_mr || mb != cs->wgc_mb);
     int inset_valid   = is_valid_dwm_inset(ml, mt, mr, mb);
     int do_recreate   = 0;
@@ -367,28 +367,11 @@ void poll_wgc_slot(int idx, CaptureSlot *cs) {
     if (do_recreate) {
         cs->zoom_wait_ticks = 0;
         cs->inset_chg_ticks = 0;
-        cs->resize_dirty    = 0;
         dtelem("WGC_RECREATE hwnd=0x%x zoomed=%d->%d inset=(%d,%d,%d,%d)->(%d,%d,%d,%d) vis=(%ld,%ld %dx%d)",
                cs->hwnd, cs->wgc_zoomed, zoomed,
                cs->wgc_ml, cs->wgc_mt, cs->wgc_mr, cs->wgc_mb,
                ml, mt, mr, mb,
                vis.left, vis.top, vw, vh);
-        release_slot_wgc(cs);
-        start_wgc_for_slot(cs);
-        return;
-    }
-
-    if (cs->resize_dirty &&
-        cs->last_w > 0 && cs->last_w == vw && cs->last_h == vh &&
-        cs->pending_gen <= cs->applied_gen && !cs->swp_in_flight &&
-        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 &&
-        (GetTickCount() - cs->last_resize_ms) >= 180) {
-        cs->resize_dirty    = 0;
-        cs->inset_chg_ticks = 0;
-        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-        EnumWindows(nudge_owned_dwm_cb, (LPARAM)(uintptr_t)hwnd);
-        dtelem("WGC_POST_RESIZE_REBIND hwnd=0x%x vis=(%ld,%ld %dx%d) inset=(%d,%d,%d,%d)",
-               cs->hwnd, vis.left, vis.top, vw, vh, ml, mt, mr, mb);
         release_slot_wgc(cs);
         start_wgc_for_slot(cs);
         return;
@@ -423,9 +406,6 @@ void poll_wgc_slot(int idx, CaptureSlot *cs) {
                 __atomic_store_n(&slot->seq, s + 2u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&g_hdr->global_frame_seq, 1u, __ATOMIC_RELEASE);
                 if (pos_chg) {
-                    if (cs->resize_dirty) {
-                        cs->last_resize_ms = GetTickCount();
-                    }
                     dtelem("WIN_RECT_CHG hwnd=0x%x vis=(%ld,%ld %dx%d) full=(%ld,%ld %ldx%ld) zoomed=%d iconic=%d (pos-only)",
                            cs->hwnd, vis.left, vis.top, vw, vh, full.left, full.top,
                            full.right - full.left, full.bottom - full.top,

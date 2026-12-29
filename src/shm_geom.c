@@ -47,9 +47,6 @@ void apply_desired_geom_for_slot(CaptureSlot *cs) {
             cs->pending_gen  = gen;
             cs->swp_issued   = 0;
             cs->stable_ticks = 0;
-            if (cs->resize_dirty) {
-                cs->last_resize_ms = GetTickCount();
-            }
             dtelem("WIN_DESIRED_GEN hwnd=0x%x gen=%u target=(%d,%d %dx%d) max=%u",
                    cs->hwnd, gen, cs->target_x, cs->target_y, cs->target_w, cs->target_h,
                    (cs->target_flags & NT_SHM_STATE_MAXIMIZED) ? 1u : 0u);
@@ -146,8 +143,6 @@ void apply_desired_geom_for_slot(CaptureSlot *cs) {
                 cs->sent_vw = cs->target_w;
                 cs->sent_vh = cs->target_h;
                 cs->sent_swp_ms = GetTickCount();
-                cs->resize_dirty = 1;
-                cs->last_resize_ms = cs->sent_swp_ms;
             }
             dtelem("WIN_APPLY_SWP hwnd=0x%x gen=%u vis=(%d,%d %dx%d) full=(%d,%d %dx%d) m=(%d,%d,%d,%d)",
                    cs->hwnd, cs->pending_gen, cs->target_x, cs->target_y, cs->target_w, cs->target_h,
@@ -375,13 +370,13 @@ void publish_frame_to_shm(int slot_idx, CaptureSlot *cs,
                IsZoomed(hw) ? 1 : 0, IsIconic(hw) ? 1 : 0);
     }
 
-    if (cs->last_w > 0 && cs->last_h > 0 && (cs->last_w != vw || cs->last_h != vh)) {
-        cs->resize_dirty = 1;
-        cs->last_resize_ms = GetTickCount();
-    } else if (cs->resize_dirty && (cs->last_x != win_x || cs->last_y != win_y)) {
-        cs->last_resize_ms = GetTickCount();
+    if (cs->last_w > 0 && cs->last_h > 0 &&
+        (cs->last_frame_x != win_x || cs->last_frame_y != win_y) &&
+        (cs->last_w != vw || cs->last_h != vh)) {
+        sync_owned_dwm_offsets((HWND)(uintptr_t)cs->hwnd);
     }
 
     cs->last_w = vw; cs->last_h = vh;
     cs->last_x = win_x; cs->last_y = win_y;
+    cs->last_frame_x = win_x; cs->last_frame_y = win_y;
 }

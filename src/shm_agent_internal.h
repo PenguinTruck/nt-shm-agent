@@ -70,11 +70,10 @@ typedef struct {
     int               pre_swp_vw, pre_swp_vh;
     int               sent_vw, sent_vh;
     DWORD             sent_swp_ms;
-    /* Debounced DWM inset tracking & post-resize WGC visual-tree rebind */
+    /* Debounced DWM inset tracking & 0ms owned-window DWM offset sync */
     int               inset_chg_ticks;
     int               zoom_wait_ticks;
-    int               resize_dirty;
-    DWORD             last_resize_ms;
+    int               last_frame_x, last_frame_y;
     /* Native Windows 11 taskbar icon 500ms sync state */
     HICON             last_hicon;
     uint32_t          last_icon_hash;
@@ -125,6 +124,7 @@ void release_slot_wgc(CaptureSlot *cs);
 int  start_wgc_for_slot(CaptureSlot *cs);
 void poll_wgc_slot(int idx, CaptureSlot *cs);
 void poll_gdi_slot(int idx, CaptureSlot *cs);
+void sync_owned_dwm_offsets(HWND owner);
 
 /* Native Windows 11 taskbar icon 500ms sync (shm_icon.c) */
 void poll_slot_icon(int idx, CaptureSlot *cs);
