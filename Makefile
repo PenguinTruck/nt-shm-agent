@@ -9,7 +9,7 @@ all: $(ALL_TARGETS)
 SHM_AGENT_SRCS := src/nt_shm_agent.c src/shm_whitelist.c src/shm_ime.c src/shm_cursor.c src/shm_input.c src/shm_geom.c src/shm_wgc.c src/shm_icon.c src/nt_audio_win.c common/audio_dsp.c
 
 nt-shm-agent.exe: $(SHM_AGENT_SRCS) src/shm_agent_internal.h src/nt_audio_win.h common/audio_dsp.h common/shm_video.h common/shm_audio.h
-	$(CC64) $(CFLAGS) -mwindows -o $@ $(SHM_AGENT_SRCS) -lsetupapi -ld3d11 -ldxgi -lruntimeobject -ldwmapi -lgdi32 -luser32 -lshell32 -lwinmm -lavrt -ladvapi32 -lole32 -luuid
+	$(CC64) $(CFLAGS) -mwindows -o $@ $(SHM_AGENT_SRCS) -lsetupapi -ld3d11 -ldxgi -lruntimeobject -ldwmapi -lgdi32 -luser32 -lshell32 -lpropsys -lshlwapi -lwinmm -lavrt -ladvapi32 -lole32 -luuid
 
 nt-vsock-rdp.exe: src/nt_vsock_rdp.c
 	$(CC64) $(CFLAGS) -mwindows -o $@ $< -lws2_32

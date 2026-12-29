@@ -1,23 +1,68 @@
 #include "shm_agent_internal.h"
+#include <shobjidl.h>
+#include <propsys.h>
+#include <propkey.h>
+#include <shlwapi.h>
 
 /* ==================== Native Windows 11 Taskbar Icon 500ms Sync ==================== */
 typedef UINT (WINAPI *PFN_PrivateExtractIconsW)(
     LPCWSTR lpszFile, int nIconIndex, int cxIcon, int cyIcon,
     HICON *phicon, UINT *piconid, UINT nIcons, UINT flags);
 
-static HICON extract_exe_hicon(HWND hwnd) {
+typedef LONG (WINAPI *PFN_GetApplicationUserModelId)(
+    HANDLE hProcess, UINT32 *applicationUserModelIdLength, PWSTR applicationUserModelId);
+
+static PFN_PrivateExtractIconsW get_private_extract_icons(void) {
+    static PFN_PrivateExtractIconsW s_fn = NULL;
+    static int s_init = 0;
+    if (!s_init) {
+        s_init = 1;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) s_fn = (PFN_PrivateExtractIconsW)(void *)GetProcAddress(u32, "PrivateExtractIconsW");
+    }
+    return s_fn;
+}
+
+static HICON extract_icon_from_file_index(const WCHAR *path, int idx) {
+    if (!path || !path[0]) return NULL;
+    PFN_PrivateExtractIconsW pfn = get_private_extract_icons();
+    HICON hi = NULL;
+    if (pfn) {
+        UINT id = 0;
+        if (pfn(path, idx, (int)NT_ICON_DIM, (int)NT_ICON_DIM, &hi, &id, 1, 0) > 0 && hi) {
+            return hi;
+        }
+    }
+    if (ExtractIconExW(path, idx, &hi, NULL, 1) > 0 && hi) {
+        return hi;
+    }
+    if (idx == 0) {
+        SHFILEINFOW sfi;
+        ZeroMemory(&sfi, sizeof(sfi));
+        if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+            return sfi.hIcon;
+        }
+    }
+    return NULL;
+}
+
+static DWORD resolve_real_window_pid(HWND hwnd) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return NULL;
-
-    /* For UWP/WinUI3 ApplicationFrameWindow hosts, resolve the real CoreWindow child PID */
+    if (!pid) return 0;
+    /* UWP/WinUI3 ApplicationFrameWindow hosts the real app in a child CoreWindow */
     WCHAR cls[64] = {0};
     if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"ApplicationFrameWindow") == 0) {
         DWORD cpid = 0;
         EnumChildWindows(hwnd, find_uwp_child_cb, (LPARAM)&cpid);
         if (cpid) pid = cpid;
     }
+    return pid;
+}
 
+static HICON extract_exe_hicon(HWND hwnd) {
+    DWORD pid = resolve_real_window_pid(hwnd);
+    if (!pid) return NULL;
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hp) return NULL;
     WCHAR exe_path[MAX_PATH * 2];
@@ -25,72 +70,97 @@ static HICON extract_exe_hicon(HWND hwnd) {
     BOOL got = QueryFullProcessImageNameW(hp, 0, exe_path, &len);
     CloseHandle(hp);
     if (!got || !exe_path[0]) return NULL;
-
-    /* Prefer razor-sharp 48x48 extraction via PrivateExtractIconsW (user32.dll) */
-    static PFN_PrivateExtractIconsW s_pfn_extract = NULL;
-    static int s_pfn_init = 0;
-    if (!s_pfn_init) {
-        s_pfn_init = 1;
-        HMODULE u32 = GetModuleHandleW(L"user32.dll");
-        if (u32) s_pfn_extract = (PFN_PrivateExtractIconsW)(void *)GetProcAddress(u32, "PrivateExtractIconsW");
-    }
-    HICON hi = NULL;
-    if (s_pfn_extract) {
-        UINT id = 0;
-        if (s_pfn_extract(exe_path, 0, (int)NT_ICON_DIM, (int)NT_ICON_DIM, &hi, &id, 1, 0) > 0 && hi) {
-            return hi;
-        }
-    }
-    if (ExtractIconExW(exe_path, 0, &hi, NULL, 1) > 0 && hi) {
-        return hi;
-    }
-    SHFILEINFOW sfi;
-    ZeroMemory(&sfi, sizeof(sfi));
-    if (SHGetFileInfoW(exe_path, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-        return sfi.hIcon;
-    }
-    return NULL;
+    return extract_icon_from_file_index(exe_path, 0);
 }
 
-/* Native Windows 11 taskbar fallback chain:
- *   Tier 1: Shell host AppUserModel icon (CabinetWClass -> explorer.exe index 0 yellow folder)
- *   Tier 2: Live Win32 WM_GETICON (ICON_BIG -> ICON_SMALL2 -> ICON_SMALL; tracks dynamic changes)
- *   Tier 3: Window class icon (GCLP_HICON -> GCLP_HICONSM)
- *   Tier 4: Executable embedded icon (ExtractIconExW index 0; resolves UWP CoreWindow PID) */
-static HICON resolve_native_taskbar_hicon(HWND hwnd, int *out_owned, int *out_static_shell) {
-    *out_owned = 0;
-    *out_static_shell = 0;
-
-    WCHAR cls[64] = {0};
-    if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"CabinetWClass") == 0) {
-        HICON hi = extract_exe_hicon(hwnd);
-        if (hi) {
-            *out_owned = 1;
-            *out_static_shell = 1;
-            return hi;
+static int normalize_bgra32_to_straight_argb(const uint32_t *src, int npix, uint32_t *out_argb) {
+    int has_alpha = 0;
+    int any_straight_gt_alpha = 0;
+    for (int i = 0; i < npix; i++) {
+        uint32_t px = src[i];
+        uint32_t a = (px >> 24) & 0xFFu;
+        if (a != 0u) {
+            has_alpha = 1;
+            uint32_t r = (px >> 16) & 0xFFu;
+            uint32_t g = (px >>  8) & 0xFFu;
+            uint32_t b =  px        & 0xFFu;
+            if (r > a || g > a || b > a) any_straight_gt_alpha = 1;
         }
     }
+    if (!has_alpha) return 0;
 
-    DWORD_PTR res = 0;
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res)
-        return (HICON)res;
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res)
-        return (HICON)res;
-    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res)
-        return (HICON)res;
-
-    HICON hi = (HICON)(uintptr_t)GetClassLongPtrW(hwnd, GCLP_HICON);
-    if (hi) return hi;
-    hi = (HICON)(uintptr_t)GetClassLongPtrW(hwnd, GCLP_HICONSM);
-    if (hi) return hi;
-
-    hi = extract_exe_hicon(hwnd);
-    if (hi) {
-        *out_owned = 1;
-        *out_static_shell = 1;
-        return hi;
+    if (any_straight_gt_alpha) {
+        memcpy(out_argb, src, (size_t)npix * sizeof(uint32_t));
+        return 1;
     }
-    return NULL;
+    for (int i = 0; i < npix; i++) {
+        uint32_t px = src[i];
+        uint32_t a = (px >> 24) & 0xFFu;
+        if (a == 0u) {
+            out_argb[i] = 0u;
+        } else if (a == 255u) {
+            out_argb[i] = px;
+        } else {
+            uint32_t r = (((px >> 16) & 0xFFu) * 255u + (a / 2u)) / a;
+            uint32_t g = (((px >>  8) & 0xFFu) * 255u + (a / 2u)) / a;
+            uint32_t b = (( px        & 0xFFu) * 255u + (a / 2u)) / a;
+            if (r > 255u) r = 255u;
+            if (g > 255u) g = 255u;
+            if (b > 255u) b = 255u;
+            out_argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    return 1;
+}
+
+static int hbitmap_to_argb48(HBITMAP hbmp, uint32_t *out_argb) {
+    if (!hbmp) return 0;
+    const int dim = (int)NT_ICON_DIM;
+    BITMAP bm;
+    ZeroMemory(&bm, sizeof(bm));
+    if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return 0;
+
+    HDC scr = GetDC(NULL);
+    HDC dst_dc = CreateCompatibleDC(scr);
+    HDC src_dc = CreateCompatibleDC(scr);
+    ReleaseDC(NULL, scr);
+    if (!dst_dc || !src_dc) {
+        if (dst_dc) DeleteDC(dst_dc);
+        if (src_dc) DeleteDC(src_dc);
+        return 0;
+    }
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = dim;
+    bi.bmiHeader.biHeight = -dim;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP dib = CreateDIBSection(dst_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    int ok = 0;
+    if (dib && bits) {
+        HGDIOBJ old_dst = SelectObject(dst_dc, dib);
+        HGDIOBJ old_src = SelectObject(src_dc, hbmp);
+        memset(bits, 0, (size_t)dim * (size_t)dim * 4u);
+        if (bm.bmWidth == dim && bm.bmHeight == dim) {
+            BitBlt(dst_dc, 0, 0, dim, dim, src_dc, 0, 0, SRCCOPY);
+        } else {
+            SetStretchBltMode(dst_dc, HALFTONE);
+            StretchBlt(dst_dc, 0, 0, dim, dim, src_dc, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+        }
+        GdiFlush();
+        ok = normalize_bgra32_to_straight_argb((const uint32_t *)bits, dim * dim, out_argb);
+        SelectObject(src_dc, old_src);
+        SelectObject(dst_dc, old_dst);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(src_dc);
+    DeleteDC(dst_dc);
+    return ok;
 }
 
 static int hicon_to_argb48(HICON hicon, uint32_t *out_argb) {
@@ -122,31 +192,9 @@ static int hicon_to_argb48(HICON hicon, uint32_t *out_argb) {
     GdiFlush();
 
     const uint32_t *src = (const uint32_t *)bits;
-    int has_alpha = 0;
     int has_visible = 0;
-    for (int i = 0; i < dim * dim; i++) {
-        if (src[i] & 0xFF000000u) { has_alpha = 1; has_visible = 1; break; }
-    }
-
-    if (ok && has_alpha) {
-        /* 32-bit ARGB icon: DrawIconEx blends premultiplied BGRA onto zeroed DIB -> un-premultiply */
-        for (int i = 0; i < dim * dim; i++) {
-            uint32_t px = src[i];
-            uint32_t a = (px >> 24) & 0xFFu;
-            if (a == 0u) {
-                out_argb[i] = 0u;
-            } else if (a == 255u) {
-                out_argb[i] = px;
-            } else {
-                uint32_t r = (((px >> 16) & 0xFFu) * 255u + (a / 2u)) / a;
-                uint32_t g = (((px >>  8) & 0xFFu) * 255u + (a / 2u)) / a;
-                uint32_t b = (( px        & 0xFFu) * 255u + (a / 2u)) / a;
-                if (r > 255u) r = 255u;
-                if (g > 255u) g = 255u;
-                if (b > 255u) b = 255u;
-                out_argb[i] = (a << 24) | (r << 16) | (g << 8) | b;
-            }
-        }
+    if (ok && normalize_bgra32_to_straight_argb(src, dim * dim, out_argb)) {
+        has_visible = 1;
     } else if (ok) {
         /* Legacy 24-bit color + 1-bit AND-mask icon: copy RGB then read DI_MASK for alpha */
         uint32_t rgb_copy[NT_ICON_MAX_PIXELS];
@@ -170,6 +218,100 @@ static int hicon_to_argb48(HICON hicon, uint32_t *out_argb) {
     return (ok && has_visible) ? 1 : 0;
 }
 
+/* Tier 1 (Official Windows 10/11 Shell Taskbar API — zero hardcoded class names):
+ *   1A. SHGetPropertyStoreForWindow(PKEY_AppUserModel_RelaunchIconResource) -> PrivateExtractIconsW
+ *   1B. SHGetPropertyStoreForWindow(PKEY_AppUserModel_ID) or GetApplicationUserModelId(process)
+ *       -> shell:AppsFolder\<AUMID> -> IShellItemImageFactory::GetImage(48x48) */
+static int try_shell_app_model_icon(HWND hwnd, uint32_t *out_argb, char *tier_tag, size_t tag_cap) {
+    WCHAR aumid[256] = {0};
+    IPropertyStore *ps = NULL;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, &IID_IPropertyStore, (void **)&ps)) && ps) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AppUserModel_RelaunchIconResource, &pv))) {
+            if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0]) {
+                const WCHAR *raw = pv.pwszVal;
+                if (raw[0] == L'@') raw++;
+                WCHAR expanded[MAX_PATH * 2] = {0};
+                if (ExpandEnvironmentStringsW(raw, expanded, MAX_PATH * 2) > 0) {
+                    int idx = PathParseIconLocationW(expanded);
+                    HICON hi = extract_icon_from_file_index(expanded, idx);
+                    if (hi) {
+                        int ok = hicon_to_argb48(hi, out_argb);
+                        DestroyIcon(hi);
+                        if (ok) {
+                            PropVariantClear(&pv);
+                            IPropertyStore_Release(ps);
+                            snprintf(tier_tag, tag_cap, "Tier1A-RelaunchIcon");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            PropVariantClear(&pv);
+        }
+
+        PropVariantInit(&pv);
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AppUserModel_ID, &pv))) {
+            if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0]) {
+                wcsncpy(aumid, pv.pwszVal, 255);
+                aumid[255] = 0;
+            }
+            PropVariantClear(&pv);
+        }
+        IPropertyStore_Release(ps);
+    }
+
+    /* Packaged MSIX/UWP processes expose their AUMID via kernel32!GetApplicationUserModelId */
+    if (!aumid[0]) {
+        static PFN_GetApplicationUserModelId s_fn = NULL;
+        static int s_init = 0;
+        if (!s_init) {
+            s_init = 1;
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32) s_fn = (PFN_GetApplicationUserModelId)(void *)GetProcAddress(k32, "GetApplicationUserModelId");
+        }
+        if (s_fn) {
+            DWORD pid = resolve_real_window_pid(hwnd);
+            if (pid) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (hp) {
+                    UINT32 alen = 256;
+                    if (s_fn(hp, &alen, aumid) != ERROR_SUCCESS) aumid[0] = 0;
+                    CloseHandle(hp);
+                }
+            }
+        }
+    }
+
+    if (aumid[0]) {
+        WCHAR parse_name[320];
+        _snwprintf(parse_name, 320, L"shell:AppsFolder\\%ls", aumid);
+        parse_name[319] = 0;
+        IShellItemImageFactory *fac = NULL;
+        if (SUCCEEDED(SHCreateItemFromParsingName(parse_name, NULL, &IID_IShellItemImageFactory, (void **)&fac)) && fac) {
+            SIZE sz = { (LONG)NT_ICON_DIM, (LONG)NT_ICON_DIM };
+            HBITMAP hbmp = NULL;
+            HRESULT hr = IShellItemImageFactory_GetImage(fac, sz, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT, &hbmp);
+            if (FAILED(hr) || !hbmp) {
+                hr = IShellItemImageFactory_GetImage(fac, sz, SIIGBF_RESIZETOFIT, &hbmp);
+            }
+            IShellItemImageFactory_Release(fac);
+            if (SUCCEEDED(hr) && hbmp) {
+                int ok = hbitmap_to_argb48(hbmp, out_argb);
+                DeleteObject(hbmp);
+                if (ok) {
+                    char aumid_utf8[96] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, aumid, -1, aumid_utf8, sizeof(aumid_utf8) - 1, NULL, NULL);
+                    snprintf(tier_tag, tag_cap, "Tier1B-AppsFolder(%s)", aumid_utf8);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static uint32_t fnv1a_32(const uint32_t *data, size_t count) {
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < count; i++) {
@@ -182,13 +324,18 @@ static uint32_t fnv1a_32(const uint32_t *data, size_t count) {
     return h ? h : 1u;
 }
 
+/* Native Windows 11 taskbar fallback chain (zero hardcoded window classes):
+ *   Tier 1: Shell AppUserModel (PKEY_AppUserModel_RelaunchIconResource / shell:AppsFolder\<AUMID>)
+ *   Tier 2: Live Win32 WM_GETICON (ICON_BIG -> ICON_SMALL2 -> ICON_SMALL; tracks dynamic changes)
+ *   Tier 3: Window class icon (GCLP_HICON -> GCLP_HICONSM)
+ *   Tier 4: Executable embedded icon (PrivateExtractIconsW 48x48 -> ExtractIconExW -> SHGetFileInfoW) */
 void poll_slot_icon(int idx, CaptureSlot *cs) {
     if (!g_icon_tbl || !cs->hwnd) return;
     DWORD now = GetTickCount();
     if (cs->last_icon_poll_ms != 0 && (now - cs->last_icon_poll_ms) < 500) return;
     cs->last_icon_poll_ms = now;
 
-    /* Static shell/exe icons (e.g. Explorer yellow folder) don't need repeated disk extraction */
+    /* Static AppUserModel / exe icons don't need repeated shell/disk lookups */
     if (cs->icon_is_static_shell && cs->last_icon_hash != 0 && g_icon_tbl->slots[idx].hwnd == cs->hwnd) {
         return;
     }
@@ -196,22 +343,64 @@ void poll_slot_icon(int idx, CaptureSlot *cs) {
     HWND hwnd = (HWND)(uintptr_t)cs->hwnd;
     if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) return;
 
-    int owned = 0, is_static = 0;
-    HICON hi = resolve_native_taskbar_hicon(hwnd, &owned, &is_static);
-    if (!hi) return;
+    uint32_t argb[NT_ICON_MAX_PIXELS];
+    char tier_tag[128] = "";
+    int got = 0;
+    int is_static = 0;
+    HICON live_hi = NULL;
 
-    if (!owned && hi == cs->last_hicon && cs->last_icon_hash != 0 &&
-        g_icon_tbl->slots[idx].hwnd == cs->hwnd) {
-        return;
+    /* Tier 1: Official Windows Shell AppUserModel API (works for Explorer, UWP/MSIX, PWAs, etc.) */
+    if (cs->last_icon_hash == 0) {
+        if (try_shell_app_model_icon(hwnd, argb, tier_tag, sizeof(tier_tag))) {
+            got = 1;
+            is_static = 1;
+        }
     }
 
-    uint32_t argb[NT_ICON_MAX_PIXELS];
-    int ok = hicon_to_argb48(hi, argb);
-    if (owned) DestroyIcon(hi);
-    if (!ok) return;
+    /* Tier 2 & 3: Live Win32 WM_GETICON -> GCLP_HICON (dynamic per-window icon) */
+    if (!got) {
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res) {
+            live_hi = (HICON)res;
+            snprintf(tier_tag, sizeof(tier_tag), "Tier2-WM_GETICON_BIG");
+        } else if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res) {
+            live_hi = (HICON)res;
+            snprintf(tier_tag, sizeof(tier_tag), "Tier2-WM_GETICON_SMALL2");
+        } else if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 5, &res) && res) {
+            live_hi = (HICON)res;
+            snprintf(tier_tag, sizeof(tier_tag), "Tier2-WM_GETICON_SMALL");
+        } else if ((live_hi = (HICON)(uintptr_t)GetClassLongPtrW(hwnd, GCLP_HICON)) != NULL) {
+            snprintf(tier_tag, sizeof(tier_tag), "Tier3-GCLP_HICON");
+        } else if ((live_hi = (HICON)(uintptr_t)GetClassLongPtrW(hwnd, GCLP_HICONSM)) != NULL) {
+            snprintf(tier_tag, sizeof(tier_tag), "Tier3-GCLP_HICONSM");
+        }
+
+        if (live_hi) {
+            if (live_hi == cs->last_hicon && cs->last_icon_hash != 0 &&
+                g_icon_tbl->slots[idx].hwnd == cs->hwnd) {
+                return;
+            }
+            got = hicon_to_argb48(live_hi, argb);
+        }
+    }
+
+    /* Tier 4: Executable embedded icon (handles console, games, Vulkan/GL demos, etc.) */
+    if (!got) {
+        HICON exe_hi = extract_exe_hicon(hwnd);
+        if (exe_hi) {
+            got = hicon_to_argb48(exe_hi, argb);
+            DestroyIcon(exe_hi);
+            if (got) {
+                is_static = 1;
+                snprintf(tier_tag, sizeof(tier_tag), "Tier4-ExeIcon");
+            }
+        }
+    }
+
+    if (!got) return;
 
     uint32_t h = fnv1a_32(argb, NT_ICON_MAX_PIXELS);
-    cs->last_hicon = owned ? NULL : hi;
+    cs->last_hicon = live_hi;
     cs->icon_is_static_shell = is_static;
     if (h == cs->last_icon_hash && g_icon_tbl->slots[idx].hwnd == cs->hwnd) {
         return;
@@ -229,6 +418,6 @@ void poll_slot_icon(int idx, CaptureSlot *cs) {
     memcpy(islot->pixels, argb, sizeof(argb));
     __atomic_store_n(&islot->seq, cur_seq + 2u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_icon_tbl->global_seq, 1u, __ATOMIC_RELEASE);
-    logmsg("[icon] Synced 48x48 native taskbar icon slot=%d hwnd=0x%x hash=0x%08x static=%d",
-           idx, cs->hwnd, h, is_static);
+    logmsg("[icon] Synced 48x48 slot=%d hwnd=0x%x hash=0x%08x via=%s",
+           idx, cs->hwnd, h, tier_tag);
 }
