@@ -44,6 +44,15 @@ static volatile LONG g_audio_stop = 0;
 static HANDLE g_play_th = NULL;
 static HANDLE g_cap_th  = NULL;
 
+/* Return 1 only while Linux v1 nt-audio-host is actually attached to IVSHMEM.
+ * When nt-hda v2 (PCIe Intel HDA) is used, host_pid is 0; keeping v1's silent
+ * IAudioClient3(minP=128) anchor closed prevents forcing cbl=2048 and prevents
+ * nt-shm-agent restarts from tearing down Windows's HDA stream out from under apps! */
+static int v1_audio_host_active(void) {
+    if (!g_ashm) return 0;
+    return __atomic_load_n(&g_ashm->host_pid, __ATOMIC_ACQUIRE) != 0u;
+}
+
 static void read_device_friendly_name(IMMDevice *dev, char *out, size_t cap) {
     out[0] = '\0';
     IPropertyStore *ps = NULL;
@@ -256,7 +265,7 @@ static int run_playback_session(IMMDeviceEnumerator *en) {
     if (FAILED(IAudioClient_Start(loop_ac))) goto cleanup;
 
     rc = 0;
-    while (!g_audio_stop) {
+    while (!g_audio_stop && v1_audio_host_active()) {
         __atomic_add_fetch(&g_ashm->agent_heartbeat, 1u, __ATOMIC_RELAXED);
 
         /* Keep silent anchor fed so engine stays locked at low latency */
@@ -340,6 +349,12 @@ static DWORD WINAPI audio_play_thread(LPVOID arg) {
     if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator_L, NULL, CLSCTX_ALL,
                                    &IID_IMMDeviceEnumerator_L, (void **)&en)) && en) {
         while (!g_audio_stop) {
+            if (!v1_audio_host_active()) {
+                __atomic_store_n(&g_ashm->play.active, 0u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_ashm->agent_heartbeat, 1u, __ATOMIC_RELAXED);
+                Sleep(200);
+                continue;
+            }
             run_playback_session(en);
             if (!g_audio_stop) Sleep(500);
         }
@@ -496,6 +511,11 @@ static DWORD WINAPI audio_cap_thread(LPVOID arg) {
     if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator_L, NULL, CLSCTX_ALL,
                                    &IID_IMMDeviceEnumerator_L, (void **)&en)) && en) {
         while (!g_audio_stop) {
+            if (!v1_audio_host_active()) {
+                __atomic_store_n(&g_ashm->win_mic_active, 0u, __ATOMIC_RELEASE);
+                Sleep(200);
+                continue;
+            }
             uint32_t mode = __atomic_load_n(&g_ashm->requested_mic_mode, __ATOMIC_ACQUIRE);
             if (mode == NT_AUDIO_MIC_RDP_AUDIN || mode == NT_AUDIO_MIC_OFF) {
                 __atomic_store_n(&g_ashm->win_mic_active, 0u, __ATOMIC_RELEASE);
