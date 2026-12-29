@@ -253,6 +253,9 @@ typedef struct {
     int               has_norm_margins;
     int               wgc_ml, wgc_mt, wgc_mr, wgc_mb; /* DWM insets when WGC session was created */
     int               wgc_zoomed;                     /* IsZoomed() when WGC session was created */
+    /* Dynamic IVSHMEM video pool allocation (supports multi-monitor / 4K+ windows > 10 MB) */
+    uint32_t          shm_off;
+    uint32_t          shm_cap;
     /* In-flight async resize coalescing (prevents SWP_ASYNCWINDOWPOS FIFO backlog) */
     int               swp_in_flight;
     int               pre_swp_vw, pre_swp_vh;
@@ -358,7 +361,9 @@ static int open_ivshmem(void) {
                      __atomic_load_n(&g_hdr->input_write_idx, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < NT_SHM_MAX_SLOTS; i++) {
-        g_hdr->slots[i].data_offset = NT_SHM_HEADER_BYTES + i * NT_SHM_SLOT_BYTES;
+        g_hdr->slots[i].data_offset = 0;
+        g_hdr->slots[i].width = 0;
+        g_hdr->slots[i].height = 0;
         g_hdr->slots[i].applied_gen = 0;
         g_hdr->slots[i].win_state = 0;
     }
@@ -1563,17 +1568,102 @@ static uint32_t evaluate_applied_gen(CaptureSlot *cs, HWND hwnd, int win_x, int 
     return cs->applied_gen;
 }
 
+#define NT_SHM_VIDEO_POOL_START  NT_SHM_HEADER_BYTES
+#define NT_SHM_VIDEO_POOL_END    (122u * 1024u * 1024u) /* NT_AUDIO_SHM_OFFSET (121.9 MB video pool) */
+#define NT_SHM_ALLOC_ALIGN       (256u * 1024u)         /* 256 KB granularity */
+
+/* Exact O(N^2) first-fit interval allocator across the 121.9 MB IVSHMEM video pool.
+ * Removes the legacy 10 MB per-window hard ceiling so 2K/4K and multi-monitor spanning
+ * windows (e.g. 3489x978 = 13.6 MB, 3840x2160 = 33.2 MB) blit seamlessly over IVSHMEM. */
+static int shm_pool_alloc(size_t need_bytes, int skip_idx, uint32_t *out_off, uint32_t *out_cap) {
+    size_t cap_headroom = need_bytes + (need_bytes / 4u);
+    if (cap_headroom < 2u * 1024u * 1024u) cap_headroom = 2u * 1024u * 1024u;
+    cap_headroom = (cap_headroom + NT_SHM_ALLOC_ALIGN - 1u) & ~(size_t)(NT_SHM_ALLOC_ALIGN - 1u);
+    size_t cap_exact = (need_bytes + NT_SHM_ALLOC_ALIGN - 1u) & ~(size_t)(NT_SHM_ALLOC_ALIGN - 1u);
+
+    uint32_t starts[NT_SHM_MAX_SLOTS], ends[NT_SHM_MAX_SLOTS];
+    int n = 0;
+    for (int i = 0; i < (int)NT_SHM_MAX_SLOTS; i++) {
+        if (i == skip_idx) continue;
+        if (g_slots[i].shm_cap > 0) {
+            starts[n] = g_slots[i].shm_off;
+            ends[n]   = g_slots[i].shm_off + g_slots[i].shm_cap;
+            n++;
+        }
+    }
+    for (int i = 1; i < n; i++) {
+        uint32_t ks = starts[i], ke = ends[i];
+        int j = i - 1;
+        while (j >= 0 && starts[j] > ks) {
+            starts[j + 1] = starts[j];
+            ends[j + 1]   = ends[j];
+            j--;
+        }
+        starts[j + 1] = ks;
+        ends[j + 1]   = ke;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        size_t try_cap = (pass == 0) ? cap_headroom : cap_exact;
+        if (try_cap == 0 || try_cap > (size_t)(NT_SHM_VIDEO_POOL_END - NT_SHM_VIDEO_POOL_START))
+            continue;
+        uint32_t cur = NT_SHM_VIDEO_POOL_START;
+        for (int i = 0; i < n; i++) {
+            if (starts[i] >= cur && (size_t)(starts[i] - cur) >= try_cap) {
+                *out_off = cur;
+                *out_cap = (uint32_t)try_cap;
+                return 0;
+            }
+            if (ends[i] > cur) cur = ends[i];
+        }
+        if (NT_SHM_VIDEO_POOL_END >= cur && (size_t)(NT_SHM_VIDEO_POOL_END - cur) >= try_cap) {
+            *out_off = cur;
+            *out_cap = (uint32_t)try_cap;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static void publish_frame_to_shm(int slot_idx, CaptureSlot *cs,
                                  const uint8_t *src, int src_stride,
                                  int vw, int vh, int win_x, int win_y) {
     if (vw <= 0 || vh <= 0) return;
-    size_t row_bytes = (size_t)vw * 4;
-    if (row_bytes * (size_t)vh > NT_SHM_SLOT_BYTES) return;
+    size_t row_bytes = (size_t)vw * 4u;
+    size_t need_bytes = row_bytes * (size_t)vh;
+    if (need_bytes == 0 || need_bytes > (size_t)(NT_SHM_VIDEO_POOL_END - NT_SHM_VIDEO_POOL_START))
+        return;
 
     NtShmSlot *slot = &g_hdr->slots[slot_idx];
-    uint8_t *dst = g_shm_base + slot->data_offset;
+    int buf_moved = 0;
+    uint32_t new_off = cs->shm_off;
+    uint32_t new_cap = cs->shm_cap;
+    int need_grow = (need_bytes > (size_t)cs->shm_cap || cs->shm_off < NT_SHM_VIDEO_POOL_START);
+    int want_shrink = (!need_grow && cs->shm_cap > 12u * 1024u * 1024u &&
+                       need_bytes * 3u < (size_t)cs->shm_cap &&
+                       cs->pending_gen <= cs->applied_gen && !cs->swp_in_flight);
+    if (need_grow || want_shrink) {
+        if (shm_pool_alloc(need_bytes, -1, &new_off, &new_cap) < 0) {
+            if (want_shrink) {
+                new_off = cs->shm_off;
+                new_cap = cs->shm_cap;
+            } else if (shm_pool_alloc(need_bytes, slot_idx, &new_off, &new_cap) < 0) {
+                logmsg("[shm] Pool OOM slot %d hwnd=0x%x (%dx%d = %.1f MB)",
+                       slot_idx, cs->hwnd, vw, vh, (double)need_bytes / (1024.0 * 1024.0));
+                return;
+            }
+        }
+        if (new_off != cs->shm_off || new_cap != cs->shm_cap) {
+            buf_moved = 1;
+            logmsg("[shm] Pool alloc slot %d hwnd=0x%x (%dx%d -> %.1f MB @ 0x%x)",
+                   slot_idx, cs->hwnd, vw, vh, (double)new_cap / (1024.0 * 1024.0), new_off);
+        }
+    }
 
-    int full_redraw = (cs->last_w != vw || cs->last_h != vh || slot->hwnd != cs->hwnd);
+    uint8_t *dst = g_shm_base + new_off;
+
+    int full_redraw = (buf_moved || cs->last_w != vw || cs->last_h != vh ||
+                       slot->hwnd != cs->hwnd || slot->data_offset != new_off);
     int dx0 = vw, dy0 = vh, dx1 = -1, dy1 = -1;
 
     if (full_redraw) {
@@ -1632,6 +1722,7 @@ static void publish_frame_to_shm(int slot_idx, CaptureSlot *cs,
         slot->dirty_x = 0; slot->dirty_y = 0; slot->dirty_w = 0; slot->dirty_h = 0;
     }
 
+    slot->data_offset = new_off;
     slot->hwnd        = cs->hwnd;
     slot->win_x       = win_x;
     slot->win_y       = win_y;
@@ -1644,6 +1735,8 @@ static void publish_frame_to_shm(int slot_idx, CaptureSlot *cs,
 
     __atomic_store_n(&slot->seq, cur_seq + 2u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_hdr->global_frame_seq, 1u, __ATOMIC_RELEASE);
+    cs->shm_off = new_off;
+    cs->shm_cap = new_cap;
 
     if (cs->last_w != vw || cs->last_h != vh || cs->last_x != win_x || cs->last_y != win_y) {
         HWND hw = (HWND)(uintptr_t)cs->hwnd;
@@ -2001,7 +2094,7 @@ static void poll_gdi_slot(int idx, CaptureSlot *cs) {
     int fh = full.bottom - full.top;
     int vw = vis.right - vis.left;
     int vh = vis.bottom - vis.top;
-    if (fw <= 0 || fh <= 0 || vw <= 0 || vh <= 0 || fw > 4096 || fh > 4096) return;
+    if (fw <= 0 || fh <= 0 || vw <= 0 || vh <= 0 || fw > 8192 || fh > 8192) return;
 
     if (ensure_dib(fw, fh) < 0) return;
     int dib_stride = g_dib_w * 4;
