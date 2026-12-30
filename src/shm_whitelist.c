@@ -112,7 +112,8 @@ void refresh_whitelist_verdicts(void) {
     uint32_t qseq = __atomic_load_n(&g_hdr->whitelist.query_seq, __ATOMIC_ACQUIRE);
     uint32_t tseq = __atomic_load_n(&g_hdr->target_seq, __ATOMIC_ACQUIRE);
     DWORD now = GetTickCount();
-    if (eseq == s_last_eseq && qseq == s_last_qseq && tseq == s_last_tseq && (now - s_last_ms < 100)) return;
+    /* Re-scan immediately on any query/target/exe change; otherwise poll every 2000ms (power saving) */
+    if (eseq == s_last_eseq && qseq == s_last_qseq && tseq == s_last_tseq && (now - s_last_ms < 2000)) return;
     s_last_eseq = eseq;
     s_last_qseq = qseq;
     s_last_tseq = tseq;

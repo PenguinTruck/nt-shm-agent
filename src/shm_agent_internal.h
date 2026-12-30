@@ -87,6 +87,8 @@ extern NtShmHeader    *g_hdr;
 extern NtShmIconTable *g_icon_tbl;
 extern CaptureSlot     g_slots[NT_SHM_MAX_SLOTS];
 extern int             g_wgc_ready;
+extern HANDLE          g_wake_main_evt;
+extern volatile DWORD  g_last_input_ms;
 
 /* Logging (nt_shm_agent.c) */
 void logmsg(const char *fmt, ...);

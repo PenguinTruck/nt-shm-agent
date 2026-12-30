@@ -215,7 +215,7 @@ typedef struct {
     volatile uint32_t agent_pid;        /* Active Windows capture agent PID */
     volatile uint32_t capture_mode;     /* 1 = PrintWindow+SHM, 2 = WGC+SHM */
     volatile uint32_t global_frame_seq; /* Incremented whenever ANY slot publishes a new frame */
-    volatile uint32_t reserved0;
+    volatile uint32_t max_fps;          /* Live active FPS cap (0 = unlimited, or e.g. 60/30/15/3) */
 
     /* Windows -> Linux: WM_NCHITTEST result of the latest NT_SHM_MOUSE_DOWN (<0.5ms!) */
     volatile uint32_t last_down_seq;
@@ -223,7 +223,7 @@ typedef struct {
     volatile int32_t  last_down_ht;
     volatile int32_t  last_down_x;
     volatile int32_t  last_down_y;
-    volatile uint32_t reserved1;
+    volatile uint32_t host_win_active;  /* 1 = Windows window focused or hovered on host, 0 = background */
 
     /* Linux -> Windows target HWND list (no vsock needed!) */
     volatile uint32_t target_seq;

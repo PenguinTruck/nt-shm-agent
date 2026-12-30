@@ -212,7 +212,23 @@ static void sync_targets_from_shm(void) {
     }
 }
 
+static int s_debug_telem = 0;
+static int s_hires_timer = 0;
+HANDLE          g_wake_main_evt = NULL;
+volatile DWORD  g_last_input_ms = 0;
+
+static void set_hires_timer(int want) {
+    if (want && !s_hires_timer) {
+        timeBeginPeriod(1);
+        s_hires_timer = 1;
+    } else if (!want && s_hires_timer) {
+        timeEndPeriod(1);
+        s_hires_timer = 0;
+    }
+}
+
 static void poll_win_gui_telemetry(void) {
+    if (!s_debug_telem) return;
     static DWORD last_poll_ms = 0;
     static HWND  prev_fg = NULL;
     static DWORD prev_flags = 0xFFFFFFFFu;
@@ -258,7 +274,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
 
     InitializeCriticalSection(&g_dlog_cs);
     g_log = fopen("C:\\nt-seamless\\shm-agent.log", "w");
-    g_dlog = fopen("C:\\nt-seamless\\shm-drag-telemetry.log", "w");
+    const char *dbg_env = getenv("NT_SHM_DEBUG_TELEM");
+    s_debug_telem = (dbg_env && dbg_env[0] == '1') ? 1 : 0;
+    if (s_debug_telem) {
+        g_dlog = fopen("C:\\nt-seamless\\shm-drag-telemetry.log", "w");
+    }
     logmsg("[shm] nt-shm-agent starting...");
     dtelem("WIN_AGENT_START pid=%lu", (unsigned long)GetCurrentProcessId());
 
@@ -269,7 +289,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         if (fn) fn((DPI_AWARENESS_CONTEXT)-4);
     }
 
-    timeBeginPeriod(1);
+    g_wake_main_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_last_input_ms = GetTickCount();
 
     while (open_ivshmem() < 0) {
         Sleep(1000);
@@ -296,6 +317,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     refresh_whitelist_verdicts();
     __atomic_store_n(&g_hdr->agent_pid, GetCurrentProcessId(), __ATOMIC_RELEASE);
 
+    DWORD    last_activity_ms = GetTickCount();
+    uint32_t prev_gseq        = __atomic_load_n(&g_hdr->global_frame_seq, __ATOMIC_RELAXED);
+    uint32_t prev_tseq        = __atomic_load_n(&g_hdr->target_seq, __ATOMIC_RELAXED);
+    DWORD    prev_in_ms       = g_last_input_ms;
+    uint32_t prev_host_act    = 0;
+
     for (;;) {
         __atomic_add_fetch(&g_hdr->agent_heartbeat, 1u, __ATOMIC_RELAXED);
         refresh_whitelist_verdicts();
@@ -317,9 +344,61 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
             }
             poll_slot_icon(i, &g_slots[i]);
         }
-        Sleep(active > 0 ? 1 : 30);
+
+        DWORD    now      = GetTickCount();
+        uint32_t cur_gseq = __atomic_load_n(&g_hdr->global_frame_seq, __ATOMIC_RELAXED);
+        uint32_t cur_tseq = __atomic_load_n(&g_hdr->target_seq, __ATOMIC_RELAXED);
+        DWORD    cur_in   = g_last_input_ms;
+        uint32_t host_act = __atomic_load_n(&g_hdr->host_win_active, __ATOMIC_RELAXED);
+        uint32_t max_fps  = __atomic_load_n(&g_hdr->max_fps, __ATOMIC_RELAXED);
+
+        if (cur_gseq != prev_gseq || cur_tseq != prev_tseq) {
+            last_activity_ms = now;
+            prev_gseq        = cur_gseq;
+            prev_tseq        = cur_tseq;
+        }
+        if (cur_in != prev_in_ms || (host_act && !prev_host_act)) {
+            last_activity_ms = now;
+            prev_in_ms       = cur_in;
+        }
+        prev_host_act = host_act;
+
+        DWORD frame_idle_ms = now - last_activity_ms;
+        DWORD in_idle_ms    = now - cur_in;
+        DWORD sleep_ms      = 1;
+        int   want_hires    = 0;
+
+        DWORD cap_ms = (max_fps > 0 && max_fps <= 240) ? (1000u / max_fps) : 1u;
+        if (cap_ms < 1) cap_ms = 1;
+
+        if (active == 0) {
+            sleep_ms   = 50;
+            want_hires = 0;
+        } else if (!host_act && frame_idle_ms >= 2000 && in_idle_ms >= 2000) {
+            /* Tier 3: background deep sleep (3 FPS) */
+            sleep_ms   = 333;
+            want_hires = 0;
+        } else if (frame_idle_ms >= 100 && in_idle_ms >= 500) {
+            /* Tier 2: idle (never faster than explicit user max_fps cap) */
+            sleep_ms   = (cap_ms > 16) ? cap_ms : 16;
+            want_hires = 0;
+        } else {
+            /* Tier 1: active — apply optional user FPS cap on video capture only */
+            sleep_ms   = cap_ms;
+            want_hires = (sleep_ms < 16) ? 1 : 0;
+        }
+        /* Keep 1 ms timer active while input thread is actively processing user input */
+        if (in_idle_ms < 500) want_hires = 1;
+        set_hires_timer(want_hires);
+
+        if (g_wake_main_evt && sleep_ms > 1) {
+            WaitForSingleObject(g_wake_main_evt, sleep_ms);
+        } else {
+            Sleep(sleep_ms);
+        }
     }
 
-    timeEndPeriod(1);
+    set_hires_timer(0);
+    if (g_wake_main_evt) CloseHandle(g_wake_main_evt);
     return 0;
 }

@@ -65,6 +65,8 @@ DWORD WINAPI input_thread_proc(LPVOID arg) {
 
     uint32_t sendinput_moves = 0;
     DWORD last_stat_ms = GetTickCount();
+    DWORD last_ev_ms   = last_stat_ms;
+    uint32_t prev_host_act = 0;
 
     for (;;) {
         MSG pmsg;
@@ -75,18 +77,31 @@ DWORD WINAPI input_thread_proc(LPVOID arg) {
         poll_ime_bridge();
         poll_cursor_sync();
 
+        DWORD now = GetTickCount();
+        uint32_t host_act = __atomic_load_n(&g_hdr->host_win_active, __ATOMIC_RELAXED);
+        if (host_act && !prev_host_act) {
+            last_ev_ms = now;
+            g_last_input_ms = now;
+            if (g_wake_main_evt) SetEvent(g_wake_main_evt);
+        }
+        prev_host_act = host_act;
+
         uint32_t ridx = __atomic_load_n(&g_hdr->input_read_idx, __ATOMIC_RELAXED);
         uint32_t widx = __atomic_load_n(&g_hdr->input_write_idx, __ATOMIC_ACQUIRE);
         if (ridx == widx) {
-            DWORD now = GetTickCount();
             if (sendinput_moves > 0 && (now - last_stat_ms >= 2000)) {
                 logmsg("[input] last 2s: SendInput=%u", sendinput_moves);
                 sendinput_moves = 0;
                 last_stat_ms = now;
             }
-            Sleep(1);
+            DWORD idle = now - last_ev_ms;
+            DWORD slp = (!host_act && idle >= 2000) ? 50 : (idle >= 500 ? 16 : 1);
+            Sleep(slp);
             continue;
         }
+        last_ev_ms = now;
+        g_last_input_ms = now;
+        if (g_wake_main_evt) SetEvent(g_wake_main_evt);
 
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
